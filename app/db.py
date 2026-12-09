@@ -425,14 +425,22 @@ class Database:
         for row in rows:
             if not row or not row[0].strip() or row[0].strip() in ("交易日期", "trade_date"):
                 continue
-            raw_date = row[0].strip().replace("/", "-")
-            if len(raw_date) == 8 and raw_date.isdigit():
-                trade_date = format_date_hyphen(raw_date)
+            date_token = row[0].strip().split()[0].replace("/", "-")
+            if len(date_token) == 8 and date_token.isdigit():
+                trade_date = format_date_hyphen(date_token)
             else:
-                parts = raw_date.split("-")
+                parts = date_token.split("-")
                 if len(parts) != 3:
                     continue
-                trade_date = f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+                try:
+                    year, month, day = int(parts[0]), int(parts[1]), int(parts[2])
+                except ValueError:
+                    continue
+                if 1 <= year < 1911:
+                    year += 1911
+                if not (1990 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
+                    continue
+                trade_date = f"{year:04d}-{month:02d}-{day:02d}"
 
             def col(idx: int) -> str:
                 return row[idx].strip() if idx < len(row) else ""

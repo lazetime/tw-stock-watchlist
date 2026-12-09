@@ -141,7 +141,8 @@ async def test_mops_filters_strictly_by_watch_codes():
             return_value=httpx.Response(200, json=[])
         )
         async with AsyncHttpClient(base_backoff=0.01) as client:
-            all_rows, by_code, _ = await fetch_daily_mops(client, "20261204", watch_codes={"2317"})
+            all_rows, by_code, _, failed_markets = await fetch_daily_mops(client, "20261204", watch_codes={"2317"})
+    assert not failed_markets
     assert list(by_code.keys()) == ["2317"]
     by_code_watched = {r["code"]: r["is_watched"] for r in all_rows}
     assert by_code_watched["2317"] is True

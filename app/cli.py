@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = get_settings()
         host = args.host or settings.app_host
         port = args.port or settings.app_port
-        uvicorn.run("app.main:app", host=host, port=port, reload=False)
+        uvicorn.run("app.main:create_app", host=host, port=port, factory=True, reload=False)
         return 0
 
     if args.command == "schedule":

@@ -12,7 +12,7 @@ async def fetch_daily_mops(
     client: AsyncHttpClient,
     target_date_str: str,
     watch_codes: set[str],
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[str], set[str]]:
     endpoints = [
         ("上市", "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"),
         ("上櫃", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O"),
@@ -21,11 +21,13 @@ async def fetch_daily_mops(
     all_rows: list[dict[str, Any]] = []
     by_code: dict[str, list[dict[str, Any]]] = {}
     warnings: list[str] = []
+    failed_markets: set[str] = set()
 
     async def _load(market_label: str, url: str) -> None:
         try:
             data = await client.get_json(url)
             if not isinstance(data, list):
+                failed_markets.add(market_label)
                 warnings.append(f"{market_label} 重大訊息回傳格式異常")
                 return
             for item in data:
@@ -75,10 +77,15 @@ async def fetch_daily_mops(
                         }
                     )
         except FetchError as exc:
+            failed_markets.add(market_label)
             warnings.append(f"{market_label} 重大訊息抓取失敗：{exc}")
 
     await asyncio.gather(*(_load(m, u) for m, u in endpoints))
-    all_rows.sort(key=lambda r: (not r["is_watched"], r["speak_time"]), reverse=False)
     # Sort watched first, then speak_time descending
-    all_rows.sort(key=lambda r: (0 if r["is_watched"] else 1, -int(r["speak_time"] or 0) if str(r["speak_time"]).isdigit() else 0))
-    return all_rows, by_code, warnings
+    all_rows.sort(
+        key=lambda r: (
+            0 if r["is_watched"] else 1,
+            -int(r["speak_time"] or 0) if str(r["speak_time"]).isdigit() else 0,
+        )
+    )
+    return all_rows, by_code, warnings, failed_markets

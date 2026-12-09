@@ -31,6 +31,3 @@ def create_app(
     application.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     application.include_router(web_router)
     return application
-
-
-app = create_app()

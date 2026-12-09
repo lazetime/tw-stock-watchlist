@@ -32,12 +32,17 @@
           <td class="num">{{ "{:,}".format(s.manual_issued_lots) }}</td>
           <td><span class="badge {% if s.enabled %}badge-completed{% else %}badge-market_closed{% endif %}">{{ '啟用' if s.enabled else '停用' }}</span></td>
           <td class="action-cell">
-            <button type="button" class="btn btn-sm btn-secondary" onclick="moveStock('{{ s.code }}', -1)">↑</button>
-            <button type="button" class="btn btn-sm btn-secondary" onclick="moveStock('{{ s.code }}', 1)">↓</button>
-            <button type="button" class="btn btn-sm btn-secondary" onclick="toggleStock('{{ s.code }}', '{{ s.name }}', {{ s.manual_issued_lots }}, {{ 'false' if s.enabled else 'true' }})">
+            <button type="button" class="btn btn-sm btn-secondary" data-move-code="{{ s.code }}" data-move-delta="-1">↑</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-move-code="{{ s.code }}" data-move-delta="1">↓</button>
+            <button type="button" class="btn btn-sm btn-secondary"
+              data-toggle-stock
+              data-code="{{ s.code }}"
+              data-name="{{ s.name }}"
+              data-lots="{{ s.manual_issued_lots }}"
+              data-next-enabled="{{ 'false' if s.enabled else 'true' }}">
               {{ '停用' if s.enabled else '啟用' }}
             </button>
-            <button type="button" class="btn btn-sm btn-danger" onclick="deleteStock('{{ s.code }}')">刪除</button>
+            <button type="button" class="btn btn-sm btn-danger" data-delete-code="{{ s.code }}">刪除</button>
           </td>
         </tr>
         {% else %}

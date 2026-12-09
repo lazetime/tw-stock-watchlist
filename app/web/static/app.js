@@ -21,7 +21,13 @@ document.addEventListener("click", (e) => {
   if (panel) panel.classList.add("active");
 });
 
-// Sortable ranking table
+// Sortable ranking table (extracts leading numeric token cleanly)
+function extractLeadingNumber(text) {
+  const m = text.trim().match(/^[+\-]?\d+(?:,\d+)*(?:\.\d+)?/);
+  if (!m) return Number.NaN;
+  return parseFloat(m[0].replaceAll(",", ""));
+}
+
 document.querySelectorAll(".sortable-table th").forEach((th) => {
   th.addEventListener("click", () => {
     const table = th.closest("table");
@@ -33,8 +39,8 @@ document.querySelectorAll(".sortable-table th").forEach((th) => {
     rows.sort((a, b) => {
       const aTxt = (a.children[colIdx]?.textContent || "").trim();
       const bTxt = (b.children[colIdx]?.textContent || "").trim();
-      const aNum = parseFloat(aTxt.replace(/[^0-9.\-]/g, ""));
-      const bNum = parseFloat(bTxt.replace(/[^0-9.\-]/g, ""));
+      const aNum = extractLeadingNumber(aTxt);
+      const bNum = extractLeadingNumber(bTxt);
       if (!Number.isNaN(aNum) && !Number.isNaN(bNum)) {
         return asc ? aNum - bNum : bNum - aNum;
       }
@@ -42,6 +48,29 @@ document.querySelectorAll(".sortable-table th").forEach((th) => {
     });
     rows.forEach((r) => tbody.appendChild(r));
   });
+});
+
+// Delegated watchlist row actions (XSS-safe data-* attributes)
+document.addEventListener("click", (e) => {
+  const toggleBtn = e.target.closest("[data-toggle-stock]");
+  if (toggleBtn) {
+    toggleStock(
+      toggleBtn.dataset.code || "",
+      toggleBtn.dataset.name || "",
+      parseInt(toggleBtn.dataset.lots || "0", 10),
+      toggleBtn.dataset.nextEnabled === "true",
+    );
+    return;
+  }
+  const moveBtn = e.target.closest("[data-move-code]");
+  if (moveBtn) {
+    moveStock(moveBtn.dataset.moveCode || "", parseInt(moveBtn.dataset.moveDelta || "0", 10));
+    return;
+  }
+  const delBtn = e.target.closest("[data-delete-code]");
+  if (delBtn) {
+    deleteStock(delBtn.dataset.deleteCode || "");
+  }
 });
 
 function filterRankingTable() {
@@ -56,18 +85,26 @@ function filterRankingTable() {
   });
 }
 
-async function pollUntilDone() {
-  for (let i = 0; i < 40; i++) {
+async function pollUntilDone(prevLatestId = 0, navigateToReport = false) {
+  for (let i = 0; i < 120; i++) {
     await new Promise((r) => setTimeout(r, 3000));
     const res = await fetch("/api/runs?limit=3");
     if (!res.ok) continue;
     const runs = await res.json();
-    if (runs.length > 0 && runs[0].status !== "running") {
-      showToast(`執行結束（狀態：${runs[0].status}），即將更新頁面...`);
-      setTimeout(() => window.location.reload(), 800);
+    const newest = runs.find((r) => Number(r.id) > prevLatestId);
+    if (newest && newest.status !== "running") {
+      showToast(`執行結束（#${newest.id} 狀態：${newest.status}），即將更新頁面...`);
+      setTimeout(() => {
+        if (navigateToReport) {
+          window.location.href = `/reports/${newest.id}`;
+        } else {
+          window.location.reload();
+        }
+      }, 800);
       return;
     }
   }
+  showToast("背景執行時間較長，請稍後手動重新整理檢視結果。", 6000);
 }
 
 async function triggerRunToday() {
@@ -77,10 +114,11 @@ async function triggerRunToday() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target_date: null, force: true, notify: true }),
   });
+  const data = await res.json();
   if (res.ok) {
-    pollUntilDone();
+    pollUntilDone(data.prev_latest_id || 0, false);
   } else {
-    showToast("啟動失敗，請檢查執行日誌");
+    showToast(`無法啟動：${data.detail || "請檢查執行日誌"}`, 5000);
   }
 }
 
@@ -101,7 +139,12 @@ async function submitBackfill(event) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target_date: dateVal.replaceAll("-", ""), force: true, notify: notifyVal }),
   });
-  if (res.ok) pollUntilDone();
+  const data = await res.json();
+  if (res.ok) {
+    pollUntilDone(data.prev_latest_id || 0, false);
+  } else {
+    showToast(`無法補跑：${data.detail || "請檢查輸入日期"}`, 5000);
+  }
 }
 
 async function retryAi(runId) {
@@ -111,7 +154,13 @@ async function retryAi(runId) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ notify: false }),
   });
-  if (res.ok) pollUntilDone();
+  const data = await res.json();
+  if (res.ok) {
+    const onDetailPage = window.location.pathname.startsWith("/reports/");
+    pollUntilDone(data.prev_latest_id || 0, onDetailPage);
+  } else {
+    showToast(`無法重跑 AI：${data.detail || "請檢查紀錄"}`, 5000);
+  }
 }
 
 async function retryNotify(runId) {

@@ -16,6 +16,8 @@ from app.fetchers.http_client import AsyncHttpClient
 from app.services.notifier import test_notification_channels
 from app.services.pipeline import (
     PipelineAlreadyRunningError,
+    _normalize_compact_date,
+    is_pipeline_locked,
     retry_ai_stage,
     retry_notify_stage,
     run_margin_backfill,
@@ -51,8 +53,15 @@ def _parse_ranking_table(markdown_report: str | None) -> list[dict[str, str]]:
         "rank", "stock", "source", "capital", "pe", "price",
         "bias", "itc_streak", "ratios", "foreign", "grade", "note",
     ]
+    in_section_3 = False
     for line in markdown_report.splitlines():
         s = line.strip()
+        if s.startswith("### "):
+            title = s[4:].replace("**", "").strip()
+            in_section_3 = title.startswith("3.")
+            continue
+        if not in_section_3:
+            continue
         if not (s.startswith("|") and s.endswith("|")):
             continue
         if re.sub(r"[\|\-\:\s]", "", s) == "":
@@ -286,10 +295,22 @@ async def api_trigger_pipeline(
 ):
     db = _db(request)
     settings = _settings(request)
+    try:
+        _normalize_compact_date(body.target_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if is_pipeline_locked(db.db_path):
+        raise HTTPException(status_code=409, detail="已有另一筆盤後管線正在執行中，請稍候再試。")
+    latest = db.get_latest_run()
+    prev_latest_id = int(latest["id"]) if latest else 0
     background_tasks.add_task(
         _bg_run_postmarket, db, settings, body.target_date, body.force, body.notify
     )
-    return {"accepted": True, "message": "已排入背景執行，請稍候重新整理或觀察執行紀錄。"}
+    return {
+        "accepted": True,
+        "prev_latest_id": prev_latest_id,
+        "message": "已排入背景執行，請稍候自動更新。",
+    }
 
 
 @router.post("/api/pipeline/retry-ai/{run_id}", status_code=202)
@@ -297,10 +318,15 @@ async def api_retry_ai(
     request: Request, run_id: int, body: RetryAiIn, background_tasks: BackgroundTasks
 ):
     db = _db(request)
-    if not db.get_run(run_id):
-        raise HTTPException(status_code=404, detail="run not found")
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="找不到該筆執行紀錄")
+    if not run.get("payload_json"):
+        raise HTTPException(status_code=400, detail="該筆紀錄尚無 payload_json，無法僅重跑 AI 階段")
+    latest = db.get_latest_run()
+    prev_latest_id = int(latest["id"]) if latest else 0
     background_tasks.add_task(retry_ai_stage, db, _settings(request), run_id, body.notify)
-    return {"accepted": True, "run_id": run_id}
+    return {"accepted": True, "run_id": run_id, "prev_latest_id": prev_latest_id}
 
 
 @router.post("/api/pipeline/retry-notify/{run_id}")

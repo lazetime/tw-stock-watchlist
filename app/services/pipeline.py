@@ -16,6 +16,7 @@ from app.constants import (
     MISSING_LABEL,
     format_date_hyphen,
     now_taipei_str,
+    to_roc_compact,
     today_taipei_compact,
 )
 from app.db import Database
@@ -75,6 +76,21 @@ def _pipeline_file_lock(db_path: Path) -> Iterator[None]:
             fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
         finally:
             fd.close()
+
+
+def is_pipeline_locked(db_path: Path) -> bool:
+    lock_path = db_path.parent / ".pipeline.lock"
+    if not lock_path.exists():
+        return False
+    fd = lock_path.open("r+")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        fd.close()
 
 
 def _normalize_compact_date(raw: str | None) -> tuple[str, bool]:
@@ -364,10 +380,15 @@ async def run_postmarket_pipeline(
                 # MOPS handling: today live fetch vs historical cache lookup (Spec Section 5.5 A-2)
                 mops_by_code: dict[str, list[dict[str, Any]]] = {}
                 mops_is_uncached_historical = False
+                mops_failed_markets: set[str] = set()
+                target_roc_compact = to_roc_compact(date_compact)
                 if is_historical:
                     if db.has_mops_for_date(formatted_date):
                         cached_mops = db.get_mops_for_date(formatted_date)
                         for m in cached_mops:
+                            clean_speak = str(m.get("speak_date") or "").replace("/", "").replace("-", "").strip()
+                            if clean_speak and clean_speak not in (target_roc_compact, date_compact):
+                                continue
                             if m["code"] in seen_codes:
                                 tags = [t for t in str(m.get("event_tags") or "").split(",") if t]
                                 desc = str(m.get("description") or "")
@@ -390,17 +411,20 @@ async def run_postmarket_pipeline(
                         warnings.append(f"歷史補跑 {formatted_date} 無當日重訊快取，已標註 {MISSING_HIST_MOPS_LABEL}")
                         market_inst["today_material_info_summary"] = MISSING_HIST_MOPS_LABEL
                 else:
-                    all_mops, mops_by_code, mops_warnings = await fetch_daily_mops(
+                    all_mops, mops_by_code, mops_warnings, mops_failed_markets = await fetch_daily_mops(
                         client, date_compact, watch_codes=seen_codes
                     )
                     warnings.extend(mops_warnings)
                     if all_mops:
                         db.replace_mops_for_date(formatted_date, all_mops)
-                    market_inst["today_material_info_summary"] = {
-                        "total_market_announcements": len(all_mops),
-                        "watchlist_stocks_with_news_count": len(mops_by_code),
-                        "watchlist_stocks_with_news_codes": list(mops_by_code.keys()),
-                    }
+                    if len(mops_failed_markets) >= 2:
+                        market_inst["today_material_info_summary"] = MISSING_LABEL
+                    else:
+                        market_inst["today_material_info_summary"] = {
+                            "total_market_announcements": len(all_mops),
+                            "watchlist_stocks_with_news_count": len(mops_by_code),
+                            "watchlist_stocks_with_news_codes": list(mops_by_code.keys()),
+                        }
 
                 # 6. Yahoo Finance quotes (market-aware 16-request optimization)
                 yahoo_inputs = []
@@ -470,19 +494,27 @@ async def run_postmarket_pipeline(
                             hist, today_vol_lots, final_issued_lots
                         )
 
+                    market_label = (
+                        price_metrics["market_label"]
+                        if price_metrics
+                        else ("上櫃" if market_type == "TPEx" else ("上市" if market_type == "TWSE" else "未知"))
+                    )
                     if mops_is_uncached_historical:
                         mops_field: Any = MISSING_HIST_MOPS_LABEL
                     else:
                         stock_mops = mops_by_code.get(code, [])
-                        mops_field = stock_mops if stock_mops else "無當日重大訊息"
+                        if stock_mops:
+                            mops_field = stock_mops
+                        elif market_label in mops_failed_markets or (market_label == "未知" and mops_failed_markets):
+                            mops_field = MISSING_LABEL
+                        else:
+                            mops_field = "無當日重大訊息"
 
                     watchlist_results.append(
                         {
                             "code": code,
                             "source": t["source_type"],
-                            "market": price_metrics["market_label"]
-                            if price_metrics
-                            else ("上櫃" if market_type == "TPEx" else ("上市" if market_type == "TWSE" else "未知")),
+                            "market": market_label,
                             "industry": industry_name,
                             "name": chinese_name,
                             "capital_yi": f"{company_info['capital_yi']}億" if company_info else MISSING_LABEL,

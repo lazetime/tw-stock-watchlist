@@ -124,9 +124,9 @@ async def _fetch_tpex_pe_openapi(client: AsyncHttpClient) -> dict[str, dict[str,
         code = get_flexible_field(item, ["SecuritiesCompanyCode", "公司代號", "股票代號", "Code", "代號"])
         if not code:
             continue
-        raw_pe = get_flexible_field(item, ["PriceEarningRatio", "本益比", "PE"])
+        raw_pe = get_flexible_field(item, ["PriceEarningRatio", "PERatio", "本益比"])
         raw_y = get_flexible_field(item, ["YieldRatio", "殖利率(%)", "殖利率", "Yield"])
-        raw_pb = get_flexible_field(item, ["PriceBookRatio", "股價淨值比", "淨值比", "PB"])
+        raw_pb = get_flexible_field(item, ["PriceBookRatio", "PBRatio", "股價淨值比", "淨值比"])
         pe_map[code] = _parse_pe_record(raw_pe, raw_y, raw_pb)
     return pe_map
 
@@ -175,6 +175,9 @@ async def fetch_market_pe_ratios(
     if not is_historical:
         try:
             tpex_map = await _fetch_tpex_pe_openapi(client)
+            if tpex_map and not any(v.get("pe") is not None for v in tpex_map.values()):
+                warnings.append("上櫃本益比 OpenAPI 欄位疑似異動（無有效 PE 數值），切換 peQry 備援")
+                tpex_map = {}
         except FetchError as exc:
             warnings.append(f"上櫃本益比 OpenAPI 異常，切換 peQry 備援：{exc}")
 
@@ -183,8 +186,8 @@ async def fetch_market_pe_ratios(
             tpex_map = await _fetch_tpex_pe_qry(client, date_str)
         except FetchError as exc:
             warnings.append(f"上櫃本益比 peQry 抓取失敗：{exc}")
-        if not tpex_map and is_historical:
-            warnings.append(f"上櫃本益比 peQry ({date_str}) 回傳空資料")
+        if not tpex_map:
+            warnings.append(f"上櫃本益比 ({date_str}) 無有效資料")
 
     merged = {**twse_map, **tpex_map}
     return merged, warnings
