@@ -66,7 +66,7 @@ async def fetch_tpex_market_institutional(
     roc_date = to_roc_date(date_str)
     url = (
         "https://www.tpex.org.tw/web/stock/3insti/3insti_summary/3itrdsum_result.php"
-        f"?l=zh-tw&o=json&se=EW&t=D&d={quote(roc_date)}"
+        f"?l=zh-tw&o=json&se=EW&t=D&d={quote(roc_date, safe='')}"
     )
     res = await client.get_json(url)
     tpex_rows: list[Any] = []
