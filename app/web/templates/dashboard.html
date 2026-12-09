@@ -1,0 +1,245 @@
+{% extends "base.html" %}
+{% block title %}總覽與報告 — 台股盤後量化系統{% endblock %}
+
+{% block content %}
+<section class="action-bar card">
+  <div class="action-meta">
+    {% if run %}
+      <span class="meta-date">最新分析日：<strong>{{ run.trade_date }}</strong></span>
+      <span class="badge badge-{{ run.status }}">{{ run.status }}</span>
+      {% if run.model_used %}<span class="meta-subtle">模型：{{ run.model_used }}</span>{% endif %}
+      {% if run.duration_ms %}<span class="meta-subtle">耗時：{{ "%.1f"|format(run.duration_ms / 1000) }}s</span>{% endif %}
+    {% else %}
+      <span class="meta-date">尚未執行過盤後分析</span>
+    {% endif %}
+  </div>
+  <div class="action-buttons">
+    <button type="button" class="btn btn-primary" onclick="triggerRunToday()">▶ 立即執行今日盤後</button>
+    <button type="button" class="btn btn-secondary" onclick="openBackfillModal()">📅 指定日期補跑</button>
+    <button type="button" class="btn btn-secondary" onclick="triggerMarginBackfill()">💰 補齊融資</button>
+  </div>
+</section>
+
+{% if warnings %}
+<section class="alert alert-warning">
+  <strong>⚠️ 本次執行警告（部分資料已降級標註）：</strong>
+  <ul>
+    {% for w in warnings %}
+      <li>{{ w }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="kpi-grid">
+  <article class="kpi-card">
+    <div class="kpi-label">加權指數</div>
+    {% if chip and chip.taiex_close is not none %}
+      <div class="kpi-value num">{{ "{:,.2f}".format(chip.taiex_close) }}</div>
+      <div class="kpi-sub num {% if (chip.taiex_change or 0) >= 0 %}pos{% else %}neg{% endif %}">
+        {{ "{:+,.2f}".format(chip.taiex_change or 0) }} ｜ 量 {{ "{:,.1f}".format(chip.twse_turnover_yi or 0) }} 億
+      </div>
+    {% else %}
+      <div class="kpi-value">--</div>
+      <div class="kpi-sub">尚無資料</div>
+    {% endif %}
+  </article>
+
+  <article class="kpi-card">
+    <div class="kpi-label">上市外資 / 投信</div>
+    {% if chip %}
+      <div class="kpi-value num">
+        <span class="{% if (chip.twse_foreign_yi or 0) >= 0 %}pos{% else %}neg{% endif %}">{{ "{:+.1f}".format(chip.twse_foreign_yi or 0) }}</span>
+        <span class="sep">/</span>
+        <span class="{% if (chip.twse_itc_yi or 0) >= 0 %}pos{% else %}neg{% endif %}">{{ "{:+.1f}".format(chip.twse_itc_yi or 0) }}</span>
+      </div>
+      <div class="kpi-sub num">
+        上櫃 外 {{ "{:+.1f}".format(chip.tpex_foreign_yi or 0) }} ｜ 投 {{ "{:+.1f}".format(chip.tpex_itc_yi or 0) }} 億
+      </div>
+    {% else %}
+      <div class="kpi-value">--</div>
+      <div class="kpi-sub">尚無資料</div>
+    {% endif %}
+  </article>
+
+  <article class="kpi-card">
+    <div class="kpi-label">融資餘額 / 維持率</div>
+    {% if chip %}
+      <div class="kpi-value num">
+        {% if chip.margin_balance_yi is not none %}{{ "{:,.1f}".format(chip.margin_balance_yi) }} 億{% else %}待 21:00{% endif %}
+      </div>
+      <div class="kpi-sub num">
+        維持率：
+        {% if chip.est_margin_ratio_pct is not none %}
+          <strong class="{% if chip.est_margin_ratio_pct < 145 %}neg{% elif chip.est_margin_ratio_pct > 175 %}pos{% endif %}">
+            {{ "{:.2f}%".format(chip.est_margin_ratio_pct) }}
+          </strong>
+        {% else %}
+          未設定基準
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="kpi-value">--</div>
+      <div class="kpi-sub">尚無資料</div>
+    {% endif %}
+  </article>
+
+  <article class="kpi-card kpi-highlight">
+    <div class="kpi-label">🏆 今日首選冠軍</div>
+    <div class="kpi-value">{{ run.champion_stock if run and run.champion_stock else "尚無" }}</div>
+    <div class="kpi-sub">
+      {% if run %}
+        共 {{ run.watchlist_count }} 檔評比 ｜ Gmail: {{ run.gmail_status or '-' }} ｜ LINE: {{ run.line_status or '-' }}
+      {% else %}
+        點擊上方「立即執行」產出首份報告
+      {% endif %}
+    </div>
+  </article>
+</section>
+
+{% if run %}
+<section class="card">
+  <div class="tabs-header">
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab active" data-tab="tab-report">完整量化報告</button>
+      <button type="button" class="tab" data-tab="tab-table">可排序評比總表 ({{ ranking_rows|length }})</button>
+      <button type="button" class="tab" data-tab="tab-json">原始 JSON 數據</button>
+    </div>
+    <div class="tab-actions">
+      <button type="button" class="btn btn-sm btn-secondary" onclick="retryAi({{ run.id }})">🔄 僅重跑 AI</button>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="retryNotify({{ run.id }})">📨 重送 Gmail / LINE</button>
+    </div>
+  </div>
+
+  <div id="tab-report" class="tab-panel active">
+    {% if run.report_html %}
+      <div class="report-html-frame">{{ run.report_html|safe }}</div>
+    {% else %}
+      <p class="empty-state">此筆執行紀錄尚無 HTML 報告（狀態：{{ run.status }}）。{% if run.error_message %}<br>訊息：{{ run.error_message }}{% endif %}</p>
+    {% endif %}
+  </div>
+
+  <div id="tab-table" class="tab-panel">
+    <div class="table-controls">
+      <label>來源篩選：
+        <select id="filter-source" onchange="filterRankingTable()">
+          <option value="">全部</option>
+          <option value="核心觀察">核心觀察</option>
+          <option value="全市場海選">全市場海選</option>
+        </select>
+      </label>
+      <label>評級篩選：
+        <select id="filter-grade" onchange="filterRankingTable()">
+          <option value="">全部</option>
+          <option value="S">S 級</option>
+          <option value="A">A 級</option>
+          <option value="B">B 級</option>
+          <option value="C">C 級</option>
+        </select>
+      </label>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table sortable-table" id="ranking-table">
+        <thead>
+          <tr>
+            <th data-col="0">排名</th>
+            <th data-col="1">代號/名稱</th>
+            <th data-col="2">來源</th>
+            <th data-col="3">股本</th>
+            <th data-col="4">本益比</th>
+            <th data-col="5">收盤價</th>
+            <th data-col="6">20MA 乖離</th>
+            <th data-col="7">投信連買</th>
+            <th data-col="8">佔量比/5日投本比</th>
+            <th data-col="9">外資動向</th>
+            <th data-col="10">評級</th>
+            <th data-col="11">一句話診斷</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in ranking_rows %}
+          <tr data-source="{{ row.source }}" data-grade="{{ row.grade }}">
+            <td class="num">{{ row.rank }}</td>
+            <td><strong>{{ row.stock }}</strong></td>
+            <td><span class="tag tag-source">{{ row.source }}</span></td>
+            <td class="num">{{ row.capital }}</td>
+            <td>{{ row.pe }}</td>
+            <td class="num">{{ row.price }}</td>
+            <td class="num">{{ row.bias }}</td>
+            <td class="num">{{ row.itc_streak }}</td>
+            <td class="num">{{ row.ratios }}</td>
+            <td>{{ row.foreign }}</td>
+            <td><span class="grade-pill grade-{{ row.grade[:1]|lower }}">{{ row.grade }}</span></td>
+            <td>{{ row.note }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="12" class="empty-state">尚無評比表格資料</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-json" class="tab-panel">
+    <pre class="json-viewer">{{ run.payload_json or '無 JSON 資料' }}</pre>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2 class="section-title">最近執行狀態</h2>
+  <div class="table-scroll">
+    <table class="data-table" id="recent-runs-table">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>交易日</th>
+          <th>類型</th>
+          <th>狀態</th>
+          <th>首選</th>
+          <th>Gmail</th>
+          <th>LINE</th>
+          <th>開始時間</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in recent_runs %}
+        <tr>
+          <td class="num">#{{ r.id }}</td>
+          <td class="num">{{ r.trade_date }}</td>
+          <td>{{ r.run_type }}</td>
+          <td><span class="badge badge-{{ r.status }}">{{ r.status }}</span></td>
+          <td>{{ r.champion_stock or '-' }}</td>
+          <td>{{ r.gmail_status or '-' }}</td>
+          <td>{{ r.line_status or '-' }}</td>
+          <td class="num">{{ r.started_at }}</td>
+          <td><a class="link" href="/reports/{{ r.id }}">檢視</a></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="empty-state">尚無執行紀錄</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<dialog id="backfill-dialog" class="modal">
+  <form method="dialog" onsubmit="submitBackfill(event)">
+    <h3>📅 指定日期補跑盤後分析</h3>
+    <p class="help-text">歷史補跑預設不推播 Gmail／LINE，以節省推播額度；如需同時寄送請勾選下方選項。</p>
+    <div class="form-group">
+      <label for="backfill-date">交易日期（YYYY-MM-DD）</label>
+      <input type="date" id="backfill-date" required>
+    </div>
+    <div class="form-group checkbox-row">
+      <input type="checkbox" id="backfill-notify">
+      <label for="backfill-notify">同時寄送 Gmail 報告與 LINE 精華摘要</label>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" onclick="document.getElementById('backfill-dialog').close()">取消</button>
+      <button type="submit" class="btn btn-primary">開始補跑</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}

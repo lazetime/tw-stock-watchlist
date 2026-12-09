@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}台股盤後雙軌量化分析系統{% endblock %}</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-icon" aria-hidden="true">📊</span>
+        <span>台股盤後雙軌量化系統</span>
+      </a>
+      <nav class="nav" aria-label="主選單">
+        <a href="/" class="nav-link {% if active_nav == 'dashboard' %}active{% endif %}">總覽與報告</a>
+        <a href="/reports" class="nav-link {% if active_nav == 'reports' %}active{% endif %}">歷史報告</a>
+        <a href="/market-chips" class="nav-link {% if active_nav == 'market_chips' %}active{% endif %}">大盤籌碼</a>
+        <a href="/mops" class="nav-link {% if active_nav == 'mops' %}active{% endif %}">重大訊息</a>
+        <a href="/settings" class="nav-link {% if active_nav == 'settings' %}active{% endif %}">名單與設定</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    {% block content %}{% endblock %}
+  </main>
+
+  <script src="/static/app.js" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

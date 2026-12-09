@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block title %}核心名單與系統設定 — 台股盤後量化系統{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h1 class="section-title">核心觀察股名單（取代原 Control!B3:C10）</h1>
+  <form class="inline-form" onsubmit="addCoreStock(event)">
+    <input type="text" id="wl-code" placeholder="股票代號（例：2330）" pattern="[0-9]{4,6}" required>
+    <input type="text" id="wl-name" placeholder="簡稱（選填，抓數自動補齊）">
+    <input type="number" id="wl-lots" min="0" value="0" placeholder="手動股本張數（0=自動）">
+    <button type="submit" class="btn btn-primary">＋ 新增 / 更新</button>
+  </form>
+
+  <div class="table-scroll">
+    <table class="data-table" id="watchlist-table">
+      <thead>
+        <tr>
+          <th>排序</th>
+          <th>股票代號</th>
+          <th>名稱</th>
+          <th>手動發行張數（0=自動）</th>
+          <th>狀態</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in watchlist %}
+        <tr data-code="{{ s.code }}">
+          <td class="num">{{ loop.index }}</td>
+          <td><strong>{{ s.code }}</strong></td>
+          <td>{{ s.name or '-' }}</td>
+          <td class="num">{{ "{:,}".format(s.manual_issued_lots) }}</td>
+          <td><span class="badge {% if s.enabled %}badge-completed{% else %}badge-market_closed{% endif %}">{{ '啟用' if s.enabled else '停用' }}</span></td>
+          <td class="action-cell">
+            <button type="button" class="btn btn-sm btn-secondary" onclick="moveStock('{{ s.code }}', -1)">↑</button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="moveStock('{{ s.code }}', 1)">↓</button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="toggleStock('{{ s.code }}', '{{ s.name }}', {{ s.manual_issued_lots }}, {{ 'false' if s.enabled else 'true' }})">
+              {{ '停用' if s.enabled else '啟用' }}
+            </button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="deleteStock('{{ s.code }}')">刪除</button>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="empty-state">尚未設定核心觀察股</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="grid-2">
+  <article class="card">
+    <h2 class="section-title">海選門檻、快取與推播開關</h2>
+    <form class="stack-form" onsubmit="saveSettings(event)">
+      <div class="form-row">
+        <label for="set-min-vol">海選最低成交量（張）</label>
+        <input type="number" id="set-min-vol" value="{{ screener.min_volume_lots }}" min="0" required>
+      </div>
+      <div class="form-row">
+        <label for="set-min-ratio">投信買超佔成交量門檻（%）</label>
+        <input type="number" id="set-min-ratio" step="0.1" value="{{ screener.min_itc_volume_ratio_pct }}" min="0" required>
+      </div>
+      <div class="form-row">
+        <label for="set-limit">海選納入家數上限</label>
+        <input type="number" id="set-limit" value="{{ screener.screener_limit }}" min="0" max="20" required>
+      </div>
+      <div class="form-row">
+        <label for="set-lookback">歷史法人快取回溯交易日數</label>
+        <input type="number" id="set-lookback" value="{{ cache.chip_lookback_trading_days }}" min="5" max="60" required>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="set-gmail" {% if notifications.enable_gmail %}checked{% endif %}>
+        <label for="set-gmail">啟用 Gmail 完整 HTML 報告寄送</label>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="set-line" {% if notifications.enable_line %}checked{% endif %}>
+        <label for="set-line">啟用 LINE 單則精華摘要推播</label>
+      </div>
+      <button type="submit" class="btn btn-primary">儲存設定</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <h2 class="section-title">金鑰狀態、通道測試與本機排程</h2>
+    <ul class="status-list">
+      <li>Gemini API Key：<strong>{{ '✅ 已設定' if env_status.gemini else '❌ 未設定（請填 .env）' }}</strong>（主力：{{ env_status.primary_models }}）</li>
+      <li>Gmail SMTP 應用程式密碼：<strong>{{ '✅ 已設定' if env_status.gmail else '❌ 未設定' }}</strong></li>
+      <li>LINE Messaging API Token：<strong>{{ '✅ 已設定' if env_status.line else '❌ 未設定' }}</strong></li>
+    </ul>
+    <div style="margin: 14px 0;">
+      <button type="button" class="btn btn-secondary" onclick="testNotifyChannels()">🧪 測試 Gmail + LINE 連線</button>
+      <div id="notify-test-result" class="help-text" style="margin-top:8px;"></div>
+    </div>
+
+    <h3 class="subsection-title">macOS launchd 自動排程狀態</h3>
+    <ul class="status-list">
+      {% for sc in schedules %}
+        <li><code>{{ sc.label }}</code>（{{ sc.description }}）：<strong>{{ '✅ 已安裝' if sc.installed else '⚪ 未安裝' }}</strong></li>
+      {% else %}
+        <li class="meta-subtle">請執行 <code>.venv/bin/python -m app.cli schedule install</code> 安裝本機每日排程。</li>
+      {% endfor %}
+    </ul>
+  </article>
+</section>
+{% endblock %}

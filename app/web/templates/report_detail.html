@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}報告 #{{ run.id }} ({{ run.trade_date }}) — 台股盤後量化系統{% endblock %}
+
+{% block content %}
+<section class="action-bar card">
+  <div class="action-meta">
+    <a class="btn btn-sm btn-secondary" href="/reports">← 返回列表</a>
+    <span class="meta-date">報告 #{{ run.id }} ｜ <strong>{{ run.trade_date }}</strong></span>
+    <span class="badge badge-{{ run.status }}">{{ run.status }}</span>
+    {% if run.champion_stock %}<span>🏆 {{ run.champion_stock }}</span>{% endif %}
+    {% if run.model_used %}<span class="meta-subtle">{{ run.model_used }}</span>{% endif %}
+  </div>
+  <div class="action-buttons">
+    {% if run.payload_json %}
+      <button type="button" class="btn btn-sm btn-secondary" onclick="retryAi({{ run.id }})">🔄 僅重跑 AI</button>
+    {% endif %}
+    {% if run.report_markdown %}
+      <button type="button" class="btn btn-sm btn-primary" onclick="retryNotify({{ run.id }})">📨 重送 Gmail / LINE</button>
+    {% endif %}
+  </div>
+</section>
+
+{% if run.error_message %}
+<section class="alert alert-danger">
+  <strong>錯誤訊息：</strong> {{ run.error_message }}
+</section>
+{% endif %}
+
+{% if warnings %}
+<section class="alert alert-warning">
+  <strong>⚠️ 執行警告：</strong>
+  <ul>
+    {% for w in warnings %}<li>{{ w }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="tabs-header">
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab active" data-tab="detail-html">HTML 報告</button>
+      <button type="button" class="tab" data-tab="detail-md">Markdown 原文</button>
+      <button type="button" class="tab" data-tab="detail-json">原始 JSON 數據</button>
+    </div>
+  </div>
+  <div id="detail-html" class="tab-panel active">
+    {% if run.report_html %}
+      <div class="report-html-frame">{{ run.report_html|safe }}</div>
+    {% else %}
+      <p class="empty-state">尚無報告 HTML</p>
+    {% endif %}
+  </div>
+  <div id="detail-md" class="tab-panel">
+    <pre class="json-viewer">{{ run.report_markdown or '無 Markdown 內容' }}</pre>
+  </div>
+  <div id="detail-json" class="tab-panel">
+    <pre class="json-viewer">{{ run.payload_json or '無 JSON 資料' }}</pre>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}每日重大訊息 — 台股盤後量化系統{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h1 class="section-title">每日重大訊息掃描紀錄</h1>
+  <form class="filter-bar" method="get" action="/mops">
+    <label>日期：
+      <select name="trade_date">
+        {% for d in dates %}
+          <option value="{{ d }}" {% if d == selected_date %}selected{% endif %}>{{ d }}</option>
+        {% else %}
+          <option value="">尚無資料</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="checkbox-inline">
+      <input type="checkbox" name="watched_only" value="true" {% if watched_only %}checked{% endif %}>
+      僅顯示觀察股
+    </label>
+    <label>標籤：
+      <select name="tag">
+        <option value="">全部標籤</option>
+        {% for t in ['法說會', '現增/籌資稀釋警戒', '庫藏股護盤', '處分資產/業外', '注意股/澄清/自結', '財報/股利', '高層異動'] %}
+          <option value="{{ t }}" {% if tag == t %}selected{% endif %}>{{ t }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <input type="search" name="keyword" value="{{ keyword }}" placeholder="搜尋代號、名稱或主旨...">
+    <button type="submit" class="btn btn-primary btn-sm">篩選</button>
+  </form>
+
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>關注</th>
+          <th>市場</th>
+          <th>時間</th>
+          <th>代號/名稱</th>
+          <th>事件標籤</th>
+          <th>主旨與摘要</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in items %}
+        <tr class="{% if item.is_watched %}row-watched{% endif %}">
+          <td>{% if item.is_watched %}<span class="badge badge-watched">⭐ 觀察股</span>{% else %}全市場{% endif %}</td>
+          <td>{{ item.market }}</td>
+          <td class="num">{{ item.speak_date }} {{ item.speak_time }}</td>
+          <td><strong>{{ item.code }}</strong> {{ item.name }}</td>
+          <td>
+            {% if item.event_tags %}
+              {% for tg in item.event_tags.split(',') %}
+                <span class="tag">{{ tg }}</span>
+              {% endfor %}
+            {% else %}
+              <span class="meta-subtle">一般公告</span>
+            {% endif %}
+          </td>
+          <td>
+            <div class="mops-subject">{{ item.subject }}</div>
+            {% if item.description %}
+              <details class="mops-desc"><summary>展開詳細說明</summary><p>{{ item.description }}</p></details>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="empty-state">查無符合條件的重大訊息</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

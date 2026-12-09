@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}歷史報告 — 台股盤後量化系統{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h1 class="section-title">歷史盤後報告與執行紀錄</h1>
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>交易日</th>
+          <th>類型</th>
+          <th>狀態</th>
+          <th>首選冠軍</th>
+          <th>檔數</th>
+          <th>模型</th>
+          <th>耗時</th>
+          <th>Gmail</th>
+          <th>LINE</th>
+          <th>時間</th>
+          <th>動作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td class="num">#{{ r.id }}</td>
+          <td class="num"><strong>{{ r.trade_date }}</strong></td>
+          <td>{{ r.run_type }}</td>
+          <td><span class="badge badge-{{ r.status }}">{{ r.status }}</span></td>
+          <td>{{ r.champion_stock or '-' }}</td>
+          <td class="num">{{ r.watchlist_count }}</td>
+          <td>{{ r.model_used or '-' }}</td>
+          <td class="num">{% if r.duration_ms %}{{ "%.1f"|format(r.duration_ms / 1000) }}s{% else %}-{% endif %}</td>
+          <td>{{ r.gmail_status or '-' }}</td>
+          <td>{{ r.line_status or '-' }}</td>
+          <td class="num">{{ r.started_at }}</td>
+          <td><a class="btn btn-sm btn-secondary" href="/reports/{{ r.id }}">檢視明細</a></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="12" class="empty-state">尚無任何報告紀錄</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
