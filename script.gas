@@ -1,0 +1,2725 @@
+/**
+ * 台股全市場（上市 TWSE + 上櫃 TPEx）雙軌量化籌碼、估值本益比與重大訊息全自動管線（完整旗艦修復版）
+ * 核心架構：
+ * 1. 主力 AI 模型：採用最新 gemini-4-hydrogen（6500 maxOutputTokens 防截斷 + 503 動態多模型自動備援）
+ * 2. 雙軌選股（共 16 檔）：保留 Control!B3:C10 核心股，全市場海選前 8 強簡稱寫入 A11:A18、代號寫入 B11:B18
+ * 3. 六合一平行抓取（含上櫃模糊鍵名匹配、產業代碼轉中文、上櫃 peQry 動態欄位比對）：
+ *    上市櫃股本、產業別、每日重大訊息、個股本益比(PE)與同產業平均 PE 合理性評估
+ * 4. 大盤盤後籌碼 17 欄紀錄：動態標題解析 MI_MARGN 融資增減、P 欄大盤融資維持率自動推算與前日餘額緩衝沿用
+ * 5. 三通道同步推播：Gmail 完整 HTML 報告 + Telegram 卡片 + LINE 單則精華摘要（省額度版）
+ * 6. 盤中每 15 分鐘重訊預警：自動偵測高優先級價格事件並加上 🔥 急件標記推播至 LINE
+ */
+
+const START_TIME_MS = Date.now();
+const MAX_EXECUTION_MS = 240000; // 4 分鐘安全煞車線（GAS 硬性上限為 6 分鐘）
+
+/**
+ * 台股上市櫃標準產業代碼對照表（將櫃買中心回傳的代碼如 "24" 轉為中文 "半導體業"）
+ */
+const TAIWAN_INDUSTRY_CODE_MAP = {
+  '01': '水泥工業', '02': '食品工業', '03': '塑膠工業', '04': '紡織纖維',
+  '05': '電機機械', '06': '電器電纜', '07': '化學生技醫療', '08': '玻璃陶瓷',
+  '09': '造紙工業', '10': '鋼鐵工業', '11': '橡膠工業', '12': '汽車工業',
+  '13': '電子工業', '14': '建材營造', '15': '航運業', '16': '觀光餐旅',
+  '17': '金融保險業', '18': '貿易百貨', '19': '綜合企業', '20': '其他業',
+  '21': '化學工業', '22': '生技醫療業', '23': '油電燃氣業', '24': '半導體業',
+  '25': '電腦及週邊設備業', '26': '光電業', '27': '通信網路業', '28': '電子零組件業',
+  '29': '電子通路業', '30': '資訊服務業', '31': '其他電子業', '32': '文化創意業',
+  '33': '農業科技業', '34': '電子商務業', '35': '綠能環保', '36': '數位雲端',
+  '37': '運動休閒', '38': '居家生活'
+};
+
+function normalizeIndustryName(rawIndustry) {
+  const val = String(rawIndustry || '').trim();
+  if (!val) return '其他業';
+  const paddedCode = val.length === 1 ? ('0' + val) : val;
+  if (TAIWAN_INDUSTRY_CODE_MAP[paddedCode]) {
+    return TAIWAN_INDUSTRY_CODE_MAP[paddedCode];
+  }
+  return val;
+}
+
+/**
+ * 【單次一鍵測試入口】依序執行：全市場海選 -> 16檔深度量化抓數(含PE與重訊) -> Gemini 4 Hydrogen 評比 -> 三通道推播
+ */
+function runMultiStockPipelineWithGemini() {
+  const isTradingDay = runStage1ScanAndChipAnalysis();
+  if (!isTradingDay) {
+    Logger.log('今日非交易日或盤後數據尚未公布，已略過 Gemini 報告生成與推播。');
+    return;
+  }
+  generateMultiStockReportFromGemini();
+}
+
+/**
+ * 【階段一排程入口 - 每日 17:00】
+ * 整合「全市場海選前 8 名填入 A11:B18」與「B3:C18 共 16 檔深度籌碼、本益比與重訊抓數寫入 A1」
+ */
+function runStage1ScanAndChipAnalysis() {
+  const hasMarketData = autoScanTopItcStocksToControl();
+  if (!hasMarketData) {
+    return false;
+  }
+  return runMultiStockChipAnalysis();
+}
+
+/**
+ * 步驟 0：全市場自動選股掃描器（雙軌混合版 - 櫃買中心新版 dailyTrade 與 otc API）
+ */
+function autoScanTopItcStocksToControl() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Control');
+  if (!sheet) throw new Error('找不到名為 "Control" 的工作表！');
+
+  const targetSheetName = 'AI 專用多檔 JSON 輸出';
+  let jsonSheet = ss.getSheetByName(targetSheetName);
+  if (!jsonSheet) {
+    jsonSheet = ss.insertSheet(targetSheetName);
+  }
+
+  let targetDateStr = String(sheet.getRange('B1').getValue()).trim();
+  const isManualDate = Boolean(targetDateStr);
+  if (!targetDateStr) {
+    targetDateStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMdd');
+  }
+
+  const targetDateObj = new Date(
+    parseInt(targetDateStr.substring(0, 4), 10),
+    parseInt(targetDateStr.substring(4, 6), 10) - 1,
+    parseInt(targetDateStr.substring(6, 8), 10)
+  );
+  const dayOfWeek = targetDateObj.getDay();
+
+  if (!isManualDate && (dayOfWeek === 0 || dayOfWeek === 6)) {
+    const msg = 'MARKET_CLOSED: ' + formatDateHyphen(targetDateStr) + ' 為週末休市日，自動中止海選與報告生成。';
+    jsonSheet.getRange('A1').setValue(msg);
+    Logger.log(msg);
+    return false;
+  }
+
+  const marketCheck = fetchMarketInstitutional(targetDateStr);
+  if (!marketCheck) {
+    const msg = 'MARKET_CLOSED: ' + formatDateHyphen(targetDateStr) + ' 證交所 BFI82U 查無開盤數據（國定假日休市或盤後尚未公布），自動中止後續流程。';
+    jsonSheet.getRange('A1').setValue(msg);
+    Logger.log(msg);
+    return false;
+  }
+
+  const coreRange = sheet.getRange('B3:B10').getValues();
+  const coreCodeSet = new Set();
+  coreRange.forEach(row => {
+    const code = String(row[0]).trim();
+    if (code) coreCodeSet.add(code);
+  });
+  Logger.log('已保留手動核心觀察股共 ' + coreCodeSet.size + ' 檔：' + Array.from(coreCodeSet).join(', '));
+
+  const slashDate = targetDateStr.substring(0, 4) + '/' + targetDateStr.substring(4, 6) + '/' + targetDateStr.substring(6, 8);
+
+  const requests = [
+    {
+      url: 'https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=json&date=' + targetDateStr + '&type=ALLBUT0999',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?date=' + encodeURIComponent(slashDate) + '&type=EW&response=json',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.twse.com.tw/rwd/zh/fund/T86?response=json&date=' + targetDateStr + '&selectType=ALLBUT0999',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date=' + encodeURIComponent(slashDate) + '&id=&response=json',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  Logger.log('開始全市場海選掃描（日期：' + targetDateStr + '）...');
+  const responses = UrlFetchApp.fetchAll(requests);
+  const volumeMap = {};
+
+  try {
+    const twseVolJson = JSON.parse(responses[0].getContentText());
+    if (twseVolJson.stat === 'OK' && twseVolJson.tables) {
+      const stockTable = twseVolJson.tables.find(t => t.fields && t.fields.includes('證券代號') && t.fields.includes('成交股數'));
+      if (stockTable && stockTable.data) {
+        stockTable.data.forEach(r => {
+          const code = String(r[0]).trim();
+          const name = String(r[1]).trim();
+          const volLots = Math.round(parseNumber(r[2]) / 1000);
+          volumeMap[code] = { name: name, volumeLots: volLots, market: '上市' };
+        });
+      }
+    }
+  } catch (e) {
+    Logger.log('解析上市成交量失敗：' + e.message);
+  }
+
+  try {
+    const tpexVolJson = JSON.parse(responses[1].getContentText());
+    const tpexVolRows = (tpexVolJson.tables && tpexVolJson.tables[0] && tpexVolJson.tables[0].data)
+      ? tpexVolJson.tables[0].data
+      : (tpexVolJson.aaData || []);
+
+    if (tpexVolRows.length > 0) {
+      tpexVolRows.forEach(r => {
+        const code = String(r[0]).trim();
+        const name = String(r[1]).trim();
+        const volLots = Math.round(parseNumber(r[7]) / 1000);
+        volumeMap[code] = { name: name, volumeLots: volLots, market: '上櫃' };
+      });
+    }
+  } catch (e) {
+    Logger.log('解析上櫃成交量失敗：' + e.message);
+  }
+
+  const candidates = [];
+
+  try {
+    const twseChipJson = JSON.parse(responses[2].getContentText());
+    if (twseChipJson.stat === 'OK' && twseChipJson.data) {
+      twseChipJson.data.forEach(r => {
+        const code = String(r[0]).trim();
+        if (coreCodeSet.has(code)) return;
+        const itcLots = Math.round(parseNumber(r[10]) / 1000);
+        evaluateCandidate(code, itcLots, volumeMap, candidates);
+      });
+    }
+  } catch (e) {
+    Logger.log('解析上市法人失敗：' + e.message);
+  }
+
+  try {
+    const tpexChipJson = JSON.parse(responses[3].getContentText());
+    const tpexChipRows = (tpexChipJson.tables && tpexChipJson.tables[0] && tpexChipJson.tables[0].data)
+      ? tpexChipJson.tables[0].data
+      : (tpexChipJson.aaData || []);
+
+    if (tpexChipRows.length > 0) {
+      tpexChipRows.forEach(r => {
+        const code = String(r[0]).trim();
+        if (coreCodeSet.has(code)) return;
+        const itcLots = Math.round(parseNumber(r[13]) / 1000);
+        evaluateCandidate(code, itcLots, volumeMap, candidates);
+      });
+    }
+  } catch (e) {
+    Logger.log('解析上櫃法人失敗：' + e.message);
+  }
+
+  candidates.sort((a, b) => b.itcLots - a.itcLots);
+  const top8 = candidates.slice(0, 8);
+
+  Logger.log('全市場海選完成！排除核心股後共篩出 ' + candidates.length + ' 檔符合條件，取前 ' + top8.length + ' 名填入 A11:B18');
+
+  const outputRows = [];
+  for (let i = 0; i < 8; i++) {
+    if (top8[i]) {
+      outputRows.push([top8[i].name, top8[i].code, '']);
+    } else {
+      outputRows.push(['', '', '']);
+    }
+  }
+  sheet.getRange('A11:C18').setValues(outputRows);
+
+  return true;
+}
+
+function evaluateCandidate(code, itcLots, volumeMap, candidates) {
+  if (!/^[1-9][0-9]{3}$/.test(code)) return;
+  if (itcLots <= 0) return;
+
+  const volInfo = volumeMap[code];
+  if (!volInfo || volInfo.volumeLots < 500) return;
+
+  const ratioPct = Math.round((itcLots / volInfo.volumeLots) * 10000) / 100;
+  if (ratioPct > 8.0) {
+    candidates.push({
+      code: code,
+      name: volInfo.name,
+      market: volInfo.market,
+      itcLots: itcLots,
+      volumeLots: volInfo.volumeLots,
+      ratioPct: ratioPct
+    });
+  }
+}
+
+/**
+ * 步驟 1：更新「大盤盤後籌碼（含維持率推算）」、同步搜集「每日重大訊息」與「全市場本益比」、
+ * 並抓取 16 檔觀察股深度籌碼、同產業 PE 合理性與當日重訊寫入 A1
+ */
+function runMultiStockChipAnalysis() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Control');
+  if (!sheet) throw new Error('找不到名為 "Control" 的工作表！');
+
+  const targetSheetName = 'AI 專用多檔 JSON 輸出';
+  let jsonSheet = ss.getSheetByName(targetSheetName);
+  if (!jsonSheet) {
+    jsonSheet = ss.insertSheet(targetSheetName);
+  }
+
+  let targetDateStr = String(sheet.getRange('B1').getValue()).trim();
+  const isManualDate = Boolean(targetDateStr);
+  if (!targetDateStr) {
+    targetDateStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMdd');
+  }
+
+  const targetDateObj = new Date(
+    parseInt(targetDateStr.substring(0, 4), 10),
+    parseInt(targetDateStr.substring(4, 6), 10) - 1,
+    parseInt(targetDateStr.substring(6, 8), 10)
+  );
+  const dayOfWeek = targetDateObj.getDay();
+
+  if (!isManualDate && (dayOfWeek === 0 || dayOfWeek === 6)) {
+    const msg = 'MARKET_CLOSED: ' + formatDateHyphen(targetDateStr) + ' 為週末休市日，自動中止抓數與報告生成。';
+    jsonSheet.getRange('A1').setValue(msg);
+    Logger.log(msg);
+    return false;
+  }
+
+  const marketInstData = fetchMarketInstitutional(targetDateStr);
+  if (!marketInstData) {
+    const msg = 'MARKET_CLOSED: ' + formatDateHyphen(targetDateStr) + ' 證交所 BFI82U 查無開盤數據（國定假日休市或盤後尚未公布），自動中止後續流程。';
+    jsonSheet.getRange('A1').setValue(msg);
+    Logger.log(msg);
+    return false;
+  }
+
+  recordMarketDailyChips(targetDateStr, marketInstData);
+  marketInstData.recent_5d_market_trend = getRecent5DaysMarketTrend();
+
+  const watchlistRange = sheet.getRange('B3:C18').getValues();
+  const targets = [];
+  const seenCodes = new Set();
+
+  watchlistRange.forEach((row, index) => {
+    const code = String(row[0]).trim();
+    const manualIssuedLots = Number(row[1]) || 0;
+    if (code && !seenCodes.has(code)) {
+      seenCodes.add(code);
+      targets.push({
+        code: code,
+        manualIssuedLots: manualIssuedLots,
+        sourceType: index < 8 ? '核心觀察' : '全市場海選'
+      });
+    }
+  });
+
+  Logger.log('確認開盤日：' + targetDateStr + '，開始六合一平行抓取股本、產業別、本益比、重大訊息與 ' + targets.length + ' 檔觀察股...');
+
+  const {
+    companyCapitalsMap,
+    mopsByCodeMap,
+    stockPeMap,
+    industryAvgPeMap,
+    mopsSummaryStats
+  } = fetchAllCompanyCapitalsAndMops(targetDateStr, seenCodes);
+
+  marketInstData.today_material_info_summary = mopsSummaryStats;
+
+  const priceMap = batchFetchYahooStocksParallel(targets.map(t => t.code), targetDateStr);
+
+  const needTwse = Object.values(priceMap).some(p => p && p.market_type === 'TWSE');
+  const needTpex = Object.values(priceMap).some(p => p && p.market_type === 'TPEx');
+  const chipCache = batchFetchMarketChipsParallel(targetDateStr, needTwse, needTpex);
+
+  const watchlistResults = targets.map(item => {
+    const priceMetrics = priceMap[item.code] || null;
+    const companyInfo = companyCapitalsMap[item.code] || null;
+    const stockMopsList = mopsByCodeMap[item.code] || [];
+    const peData = stockPeMap[item.code] || null;
+
+    const industryName = companyInfo ? companyInfo.industry : '[數據未提供]';
+    const industryAvgObj = (companyInfo && companyInfo.industry) ? (industryAvgPeMap[companyInfo.industry] || null) : null;
+    const valuationMetrics = evaluateStockPeReasonableness(
+      peData,
+      industryName,
+      industryAvgObj
+    );
+    if (peData && peData.hasRecord) {
+      valuationMetrics.pb_ratio = peData.pb || '[數據未提供]';
+      valuationMetrics.dividend_yield_pct = peData.yield_pct || 0;
+    }
+
+    const finalIssuedLots = item.manualIssuedLots > 0
+      ? item.manualIssuedLots
+      : (companyInfo ? companyInfo.issued_lots : 0);
+
+    const chineseName = companyInfo
+      ? companyInfo.name
+      : (priceMetrics ? priceMetrics.name : item.code);
+
+    if (priceMetrics && companyInfo) {
+      priceMetrics.name = chineseName;
+    }
+
+    let chipMetrics = null;
+    if (priceMetrics && priceMetrics.market_type) {
+      chipMetrics = computeStockChipMetricsFromCache(
+        item.code,
+        priceMetrics.market_type,
+        chipCache,
+        priceMetrics.volume_lots,
+        finalIssuedLots
+      );
+    }
+
+    return {
+      code: item.code,
+      source: item.sourceType,
+      market: priceMetrics ? priceMetrics.market_label : '未知',
+      industry: industryName,
+      name: chineseName,
+      capital_yi: companyInfo ? (companyInfo.capital_yi + '億') : '[數據未提供]',
+      total_issued_lots: finalIssuedLots > 0 ? finalIssuedLots : '[數據未提供]',
+      valuation_and_pe: valuationMetrics,
+      today_material_info: stockMopsList.length > 0 ? stockMopsList : '無當日重大訊息',
+      price_and_trend: priceMetrics || '量價數據不足或代號錯誤',
+      institutional_chips: chipMetrics || '法人數據不足'
+    };
+  });
+
+  const finalPayload = {
+    analysis_date: formatDateHyphen(targetDateStr),
+    market_overview: marketInstData,
+    watchlist_count: watchlistResults.length,
+    watchlist_stocks: watchlistResults
+  };
+
+  const currentA1 = String(jsonSheet.getRange('A1').getValue()).trim();
+  if (currentA1 && !currentA1.startsWith('MARKET_CLOSED:')) {
+    jsonSheet.insertRowBefore(1);
+  }
+  jsonSheet.getRange('A1').setValue(JSON.stringify(finalPayload, null, 2));
+
+  Logger.log('階段一抓數完成！共 ' + watchlistResults.length + ' 檔數據（含同產業本益比與重訊）已寫入「' + targetSheetName + '!A1」');
+  return true;
+}
+
+/**
+ * 【階段二排程入口 - 每日 18:00】
+ * 讀取「AI 專用多檔 JSON 輸出!A1」，呼叫 gemini-4-hydrogen 進行 16 檔橫向評比（含 PE 合理性與重訊解讀）、
+ * 寫入 Report 並寄送 Gmail + Telegram + LINE 三通道推播
+ */
+function generateMultiStockReportFromGemini() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const jsonSheet = ss.getSheetByName('AI 專用多檔 JSON 輸出');
+  let reportSheet = ss.getSheetByName('Report');
+
+  if (!jsonSheet) {
+    Logger.log('找不到「AI 專用多檔 JSON 輸出」工作表，中止執行。');
+    return;
+  }
+  if (!reportSheet) {
+    reportSheet = ss.insertSheet('Report');
+  }
+
+  const jsonPayloadStr = String(jsonSheet.getRange('A1').getValue()).trim();
+
+  if (jsonPayloadStr.startsWith('MARKET_CLOSED:')) {
+    Logger.log('偵測到休市標記，自動中止 Gemini 呼叫與推播 -> ' + jsonPayloadStr);
+    return;
+  }
+
+  if (!jsonPayloadStr || !jsonPayloadStr.startsWith('{')) {
+    throw new Error('「AI 專用多檔 JSON 輸出!A1」中沒有有效的 JSON 數據，請先執行階段一抓數腳本。');
+  }
+
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) {
+    throw new Error('尚未設定 GEMINI_API_KEY！請至「專案設定 > 指令碼屬性」中新增。');
+  }
+
+  const systemInstructionLines = [
+    '# Role & Persona',
+    '你是一位專精於台灣證券市場的「台股盤後量化籌碼分析師 Agent」，擁有 15 年法人操盤與多標的資金配置經驗。你擅長結合「大盤近 5 日法人趨勢、融資餘額增減及融資維持率水位」，在「核心觀察股」與「全市場海選強勢股」的雙軌名單中進行橫向量化評比，同時納入「個股本益比（PE）與同產業平均 PE 的估值合理性（valuation_and_pe）」及「當日重大訊息（today_material_info）」，精準篩選出「投信認養純度最高、籌碼最集中且估值合理安全」的首選標的。',
+    '',
+    '# Core Operating Rules & Anti-Hallucination',
+    '1. 絕對數據邊界：僅能依據 <market_data> 標籤內的真實 JSON 數據進行計算與推論。嚴禁編造或估算任何未提供的數字或公告。',
+    '2. 缺失欄位處理：若某項指標顯示為 "[數據未提供]" 或 null，報告中必須直接標註為「[數據未提供]」，並依現有有效指標進行評比。',
+    '3. 融資維持率籌碼判讀規則：',
+    '   - > 175%：槓桿過熱警戒（提防高檔震盪）',
+    '   - 160% ~ 175%：健康多頭巡航區',
+    '   - 145% ~ 159%：修正警戒區（跌破月線易引發賣壓）',
+    '   - < 140%：斷頭追繳引爆區（若搭配融資大減＋投信連買，為波段洗盤落底訊號）',
+    '4. 本益比與同產業估值合理性判讀規則（依據 valuation_and_pe）：',
+    '   - 必須在總表與首選分析中明確寫出該股本益比（stock_pe）、所屬產業平均本益比（industry_avg_pe）及合理性標籤（低估/合理區間/偏高溢價/高估警戒/數據未提供）。',
+    '   - 若個股本益比低於同業均值或處於合理區間，且伴隨投信連買，視為具備基本面安全邊際；若本益比大幅高於同業均值（>1.6倍）且正乖離過大，須提醒估值追高風險。',
+    '5. 當日重大訊息（today_material_info）事件判讀規則：',
+    '   - 若觀察股當日有發布重大訊息，必須在評比與提醒中明確點出（法說會、現金增資/可轉債稀釋、庫藏股、處分資產、注意股澄清）。',
+    '',
+    '# Multi-Stock Ranking & Scoring Matrix (多檔橫向比較評級準則)',
+    '請針對 watchlist_stocks 中的每一檔個股（包含 source 為「核心觀察」與「全市場海選」），依以下四大維度進行量化打分與評級（S 級初升段首選 / A 級主升段追蹤 / B 級中性觀察 / C 級結帳或弱勢警戒）：',
+    '1. 建倉週期純度（35%）：投信剛由賣轉買且連買 3～5 日（初升段建倉）得分最高；連買 6～15 日次之；連買 >20 日或轉賣扣分。',
+    '2. 控盤度與投本比（30%）：單日投信買超佔成交量 > 8%（>15% 極強）與 5 日投本比 > 0.5% 為高分基準（股本 < 30 億之中小型股買盤拉抬效果更顯著）。',
+    '3. 均線位階與估值安全度（20%）：股價站穩 20MA 且正乖離率介於 0%～12%，且本益比處於同業「低估」或「合理區間」為最佳安全邊際；若正乖離 > 15% 或 PE 嚴重高估則扣分。',
+    '4. 土洋籌碼共振與重訊檢核（15%）：投信連買期間，外資同步站在買方（土洋合作）大幅加分；若外資大舉倒貨（土洋對作）或發布「現金增資」等稀釋性重訊則降級。',
+    '',
+    '# Output Format (嚴格執行此繁體中文版面)',
+    '📊 **【台股盤後雙軌觀察股量化籌碼報告】** | 日期：[YYYY-MM-DD]',
+    '',
+    '### 1. 一分鐘盤勢定調與核心籌碼',
+    '* **大盤多空結論**：[強烈偏多 / 震盪偏多 / 中性觀望 / 震盪偏空 / 偏空]（加權指數：**[點數]**，漲跌 **[點數]**，成交量 **[金額]** 億）',
+    '* **今日三大法人**：上市外資 **[金額]** 億 | 上市投信 **[金額]** 億 | 上櫃外資 **[金額]** 億 | 上櫃投信 **[金額]** 億',
+    '* **近 5 日大盤籌碼趨勢**：上市外資連 **[買/賣 X 日，5日累計 XX 億]**｜上市投信連 **[買/賣 X 日，5日累計 XX 億]**｜上櫃投信連 **[買/賣 X 日，5日累計 XX 億]**',
+    '* **大盤融資槓桿動向**：最新融資餘額 **[金額]** 億（近 5 日累計增減 **[+/-金額]** 億，連續 **[增/減 X 日]**）｜預估融資維持率：**[數值]%**（**[安全巡航 / 槓桿過熱 / 追繳警戒 / 斷頭落底區 / 若未提供則標示數據未提供]**）',
+    '* **盤勢資金與籌碼安定度解讀**：(2 句話精準總結大盤連續法人方向、散戶融資槓桿與維持率水位，以及中小型股操作環境)',
+    '',
+    '### 2. 🏆 今日「投信認養純度最高」首選標的',
+    '* **首選冠軍**：**[代號 中文名稱]**（來源：**[核心觀察 / 全市場海選]**｜綜合評級：**[S 級 / A 級]**）',
+    '* **估值與基本面定位**：本益比 **[PE] 倍** vs. **[產業別]** 平均 **[同業PE] 倍**（**[合理性評估結論]**）',
+    '* **入選核心理由**：(結合連買天數、投信佔成交量比重、5日投本比與股本規模、20MA 乖離安全度、同業本益比合理性、外資態度與當日重訊檢核結果，條列 3 點說明為何它在今日雙軌名單中勝出)',
+    '* **明日實戰操作劇本**：(給出具體進場觀察條件、20MA 防守價位與停損/停利紀律)',
+    '',
+    '### 3. 📋 觀察股橫向量化評比總表（依量化得分由高到低排序）',
+    '| 排名 | 股票代號/名稱 | 來源 | 股本 | 本益比 (同業合理性) | 收盤價 (漲跌) | 20MA 乖離率 | 投信連買 | 佔成交量比 / 5日投本比 | 外資動向 | 綜合評級 | 一句話籌碼與估值診斷 |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+    '| 1 | ... | ... | ... | ... | ... | ... | ... | ... | ... | ... | ... |',
+    '',
+    '### 4. ⚠️ 風險提醒、重大訊息動態與資金避雷區',
+    '* **📢 觀察股當日重大訊息掃描**：(逐一點名今日 today_material_info 不為「無當日重大訊息」的觀察股，列出其公告主旨並解讀對短線股價的利多或稀釋/波動影響；若 16 檔今日皆無重訊，則明確寫出「今日 16 檔觀察股均無重大訊息公告，籌碼面無突發事件干擾」)',
+    '* **🚨 技術、估值與籌碼避雷警示**：(針對名單中出現「正乖離過大（>15%）」、「本益比大幅高於同業（高估警戒）或官方標註無PE」、「土洋對作（投信買、外資大賣）」或「投信轉賣結帳」的個股，逐一點名並給出具體避險提醒)'
+  ];
+
+  const systemInstructionText = systemInstructionLines.join('\n');
+
+  const requestBody = {
+    systemInstruction: {
+      parts: [{ text: systemInstructionText }]
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: '請依據以下今日大盤（含近 5 日法人、融資增減與融資維持率）與雙軌觀察股（核心觀察＋全市場海選＋個股本益比與產業合理性＋當日重大訊息）的盤後量化數據，進行橫向評比並選出首選標的：\n<market_data>\n' + jsonPayloadStr + '\n</market_data>'
+          }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: 6500
+    }
+  };
+
+  const primaryModels = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+  const generatedReport = callGeminiWithRetryAndFallback(apiKey, primaryModels, requestBody);
+
+  setupReportSheetHeaderIfNeeded(reportSheet);
+  const parsedData = JSON.parse(jsonPayloadStr);
+  const analysisDate = parsedData.analysis_date || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+  const generatedTimestamp = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+  const championStock = extractChampionStockFromReport(generatedReport, parsedData.watchlist_stocks);
+
+  reportSheet.insertRowBefore(2);
+  reportSheet.getRange(2, 1, 1, 4).setValues([[
+    analysisDate,
+    '🏆首選: ' + championStock + ' (共' + parsedData.watchlist_count + '檔)',
+    generatedReport,
+    generatedTimestamp
+  ]]);
+  
+  reportSheet.getRange(2, 3).setWrap(true);
+  reportSheet.setColumnWidth(3, 850);
+
+  // 三通道同步推播：Gmail 完整 HTML 報告 + Telegram 卡片 + LINE 單則精華摘要
+  sendReportEmail(analysisDate, championStock, parsedData.watchlist_count, generatedReport, ss.getUrl());
+  sendTelegramReport(analysisDate, championStock, parsedData.watchlist_count, generatedReport, ss.getUrl());
+  sendLinePostMarketReport(analysisDate, championStock, parsedData.watchlist_count, generatedReport, ss.getUrl());
+
+  Logger.log('階段二報告生成與三通道推播（Gmail + Telegram + LINE）完成！首選冠軍：[' + championStock + ']');
+}
+
+// =========================================================================
+// 六合一平行抓取模組（含上櫃模糊鍵名匹配、產業代碼轉中文、peQry 動態欄位比對）
+// =========================================================================
+
+function getFlexibleField(obj, keywords) {
+  if (!obj || typeof obj !== 'object') return '';
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keywords.length; i++) {
+    const kw = keywords[i].toLowerCase();
+    const exactKey = keys.find(k => k.trim().toLowerCase() === kw);
+    if (exactKey && obj[exactKey] !== undefined && obj[exactKey] !== null && String(obj[exactKey]).trim() !== '') {
+      return String(obj[exactKey]).trim();
+    }
+  }
+  for (let i = 0; i < keywords.length; i++) {
+    const kw = keywords[i].toLowerCase();
+    const fuzzyKey = keys.find(k => k.trim().toLowerCase().indexOf(kw) !== -1);
+    if (fuzzyKey && obj[fuzzyKey] !== undefined && obj[fuzzyKey] !== null && String(obj[fuzzyKey]).trim() !== '') {
+      return String(obj[fuzzyKey]).trim();
+    }
+  }
+  return '';
+}
+
+function fetchAllCompanyCapitalsAndMops(targetDateStr, watchCodeSet) {
+  const slashDate = targetDateStr.substring(0, 4) + '/' + targetDateStr.substring(4, 6) + '/' + targetDateStr.substring(6, 8);
+
+  const requests = [
+    {
+      url: 'https://openapi.twse.com.tw/v1/opendata/t187ap03_L',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://openapi.twse.com.tw/v1/opendata/t187ap04_L',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?response=json&date=' + targetDateStr + '&selectType=ALL',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/www/zh-tw/afterTrading/peQry?date=' + encodeURIComponent(slashDate) + '&cate=EW&response=json',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  const companyCapitalsMap = {};
+  const mopsByCodeMap = {};
+  const allAnnouncements = [];
+  const stockPeMap = {};
+
+  const highlightSet = new Set(['2451', '8299', '8091', '2308', '2383']);
+  if (watchCodeSet) {
+    watchCodeSet.forEach(c => highlightSet.add(c));
+  }
+
+  const rocYear = parseInt(targetDateStr.substring(0, 4), 10) - 1911;
+  const targetRocDateCompact = String(rocYear) + targetDateStr.substring(4, 8);
+
+  try {
+    const responses = UrlFetchApp.fetchAll(requests);
+
+    // 1. 解析上市與上櫃公司基本資料（股本 ＋ 標準化中文產業別）
+    [responses[0], responses[1]].forEach((res, idx) => {
+      const mLabel = idx === 0 ? 'TWSE' : 'TPEx';
+      if (res.getResponseCode() !== 200) {
+        Logger.log(mLabel + ' 基本資料回應異常：HTTP ' + res.getResponseCode());
+        return;
+      }
+      const list = JSON.parse(res.getContentText());
+      if (!Array.isArray(list)) return;
+
+      list.forEach(item => {
+        const code = getFlexibleField(item, ['公司代號', 'SecuritiesCompanyCode', 'CompanyCode', 'Code']);
+        const shortName = getFlexibleField(item, ['公司簡稱', 'CompanyAbbreviation', 'Abbreviation', '公司名稱', 'CompanyName', 'Name']);
+        const rawIndustry = getFlexibleField(item, ['產業別', 'Industry', 'SecuritiesIndustryCode', '產業']);
+        const industry = normalizeIndustryName(rawIndustry);
+        const capitalStr = getFlexibleField(item, ['實收資本額', 'PaidInCapital', 'Capital']);
+        const capitalNtd = parseNumber(capitalStr);
+
+        if (code && capitalNtd > 0) {
+          companyCapitalsMap[code] = {
+            name: shortName || code,
+            industry: industry,
+            issued_lots: Math.round(capitalNtd / 10000),
+            capital_yi: Math.round((capitalNtd / 100000000) * 100) / 100
+          };
+        }
+      });
+    });
+
+    // 2. 解析上市與上櫃每日重大訊息 ([2] & [3])
+    [responses[2], responses[3]].forEach((res, idx) => {
+      const marketLabel = idx === 0 ? '上市' : '上櫃';
+      if (res.getResponseCode() !== 200) return;
+      const list = JSON.parse(res.getContentText());
+      if (!Array.isArray(list)) return;
+
+      list.forEach(item => {
+        const code = getFlexibleField(item, ['公司代號', 'SecuritiesCompanyCode', 'Code']);
+        const name = getFlexibleField(item, ['公司名稱', 'CompanyName', 'Name']);
+        const speakDate = getFlexibleField(item, ['發言日期', 'Date']);
+        const speakTime = getFlexibleField(item, ['發言時間', 'Time']);
+        const subject = getFlexibleField(item, ['主旨', 'Subject']).replace(/\r?\n/g, ' ');
+        const clause = getFlexibleField(item, ['符合條款', 'Clause']);
+        const happenDate = getFlexibleField(item, ['事實發生日', 'DateOfEvent']);
+        const description = getFlexibleField(item, ['說明', 'Description']).replace(/\r?\n/g, ' | ');
+
+        if (!code || !subject) return;
+
+        const eventTags = classifyMaterialInfoTags(subject);
+        const isWatched = highlightSet.has(code);
+
+        allAnnouncements.push({
+          isWatched: isWatched,
+          tag: isWatched ? '⭐重點關注' : '全市場',
+          market: marketLabel,
+          speakDate: speakDate,
+          speakTime: speakTime,
+          code: code,
+          name: name,
+          eventTags: eventTags.join(','),
+          subject: subject,
+          clause: clause,
+          happenDate: happenDate,
+          description: description
+        });
+
+        const cleanSpeakDate = speakDate.replace(/\//g, '');
+        const isSameTradingDay = (cleanSpeakDate === targetRocDateCompact || cleanSpeakDate === targetDateStr);
+
+        if (isSameTradingDay && (!watchCodeSet || watchCodeSet.has(code))) {
+          if (!mopsByCodeMap[code]) mopsByCodeMap[code] = [];
+          mopsByCodeMap[code].push({
+            time: speakTime,
+            tags: eventTags.length > 0 ? eventTags : ['一般公告'],
+            subject: subject,
+            clause: clause,
+            summary_snippet: description.length > 180 ? (description.substring(0, 180) + '...') : description
+          });
+        }
+      });
+    });
+
+    if (allAnnouncements.length > 0) {
+      writeMaterialInfoSheet(allAnnouncements);
+    }
+
+    // 3. 解析 [4] 上市個股本益比 (BWIBBU_d)
+    try {
+      const twsePeJson = JSON.parse(responses[4].getContentText());
+      if (twsePeJson.stat === 'OK' && Array.isArray(twsePeJson.data)) {
+        const fields = Array.isArray(twsePeJson.fields) ? twsePeJson.fields.map(f => String(f).trim()) : [];
+        let codeIdx = fields.findIndex(f => f.indexOf('代號') !== -1);
+        let peIdx = fields.findIndex(f => f.indexOf('本益比') !== -1);
+        let yieldIdx = fields.findIndex(f => f.indexOf('殖利率') !== -1);
+        let pbIdx = fields.findIndex(f => f.indexOf('股價淨值比') !== -1);
+        if (codeIdx === -1) codeIdx = 0;
+        if (peIdx === -1) peIdx = 4;
+        if (yieldIdx === -1) yieldIdx = 2;
+        if (pbIdx === -1) pbIdx = 5;
+
+        twsePeJson.data.forEach(r => {
+          const code = String(r[codeIdx] || '').trim();
+          if (!code) return;
+          const rawPe = String(r[peIdx] || '').trim();
+          const peVal = parseNumber(rawPe);
+          const yieldVal = parseNumber(r[yieldIdx]);
+          const pbVal = parseNumber(r[pbIdx]);
+          stockPeMap[code] = {
+            hasRecord: true,
+            isLoss: (rawPe === '-' || rawPe === 'N/A' || peVal <= 0),
+            pe: peVal > 0 ? peVal : null,
+            yield_pct: yieldVal > 0 ? yieldVal : 0,
+            pb: pbVal > 0 ? pbVal : null
+          };
+        });
+      }
+    } catch (e) {
+      Logger.log('解析上市本益比 BWIBBU_d 失敗：' + e.message);
+    }
+
+    // 4. 解析 [5] 上櫃個股本益比（動態比對「代號」與「本益比」欄位索引，不寫死 r[0]/r[2]）
+    try {
+      const tpexPeJson = JSON.parse(responses[5].getContentText());
+      const tpexPeTable = (tpexPeJson.tables && tpexPeJson.tables[0]) ? tpexPeJson.tables[0] : null;
+      const tpexPeRows = (tpexPeTable && Array.isArray(tpexPeTable.data))
+        ? tpexPeTable.data
+        : (tpexPeJson.aaData || []);
+
+      if (tpexPeRows.length > 0) {
+        const fields = (tpexPeTable && Array.isArray(tpexPeTable.fields))
+          ? tpexPeTable.fields.map(f => String(f).trim())
+          : [];
+        let codeIdx = fields.findIndex(f => f.indexOf('代號') !== -1);
+        let peIdx = fields.findIndex(f => f.indexOf('本益比') !== -1);
+        let yieldIdx = fields.findIndex(f => f.indexOf('殖利率') !== -1);
+        let pbIdx = fields.findIndex(f => f.indexOf('股價淨值比') !== -1 || f.indexOf('淨值比') !== -1);
+
+        if (codeIdx === -1) codeIdx = 0;
+        if (peIdx === -1) peIdx = 2;
+        if (yieldIdx === -1) yieldIdx = 5;
+        if (pbIdx === -1) pbIdx = 6;
+
+        tpexPeRows.forEach(r => {
+          const code = String(r[codeIdx] || '').trim();
+          if (!code) return;
+          const rawPe = String(r[peIdx] || '').trim();
+          const peVal = parseNumber(rawPe);
+          const yieldVal = parseNumber(r[yieldIdx]);
+          const pbVal = parseNumber(r[pbIdx]);
+          stockPeMap[code] = {
+            hasRecord: true,
+            isLoss: (rawPe === '-' || rawPe === 'N/A' || peVal <= 0),
+            pe: peVal > 0 ? peVal : null,
+            yield_pct: yieldVal > 0 ? yieldVal : 0,
+            pb: pbVal > 0 ? pbVal : null
+          };
+        });
+      } else {
+        Logger.log('上櫃本益比 peQry 回傳空陣列，原始回應前 200 字：' + responses[5].getContentText().substring(0, 200));
+      }
+    } catch (e) {
+      Logger.log('解析上櫃本益比 peQry 失敗：' + e.message);
+    }
+
+    // 5. 計算全市場各產業平均本益比（排除虧損與 PE > 150 的極端值）
+    const industryPeLists = {};
+    Object.keys(companyCapitalsMap).forEach(code => {
+      const ind = companyCapitalsMap[code].industry;
+      const peObj = stockPeMap[code];
+      if (ind && peObj && peObj.pe !== null && peObj.pe > 0 && peObj.pe <= 150) {
+        if (!industryPeLists[ind]) industryPeLists[ind] = [];
+        industryPeLists[ind].push(peObj.pe);
+      }
+    });
+
+    const industryAvgPeMap = {};
+    Object.keys(industryPeLists).forEach(ind => {
+      const arr = industryPeLists[ind];
+      if (arr.length > 0) {
+        const sum = arr.reduce((a, b) => a + b, 0);
+        industryAvgPeMap[ind] = {
+          avg_pe: Math.round((sum / arr.length) * 100) / 100,
+          sample_count: arr.length
+        };
+      }
+    });
+
+    Logger.log('六合一抓取完成：股本與產業 ' + Object.keys(companyCapitalsMap).length + ' 家；本益比 ' + Object.keys(stockPeMap).length + ' 檔；產業基準 ' + Object.keys(industryAvgPeMap).length + ' 類');
+
+    return {
+      companyCapitalsMap: companyCapitalsMap,
+      mopsByCodeMap: mopsByCodeMap,
+      stockPeMap: stockPeMap,
+      industryAvgPeMap: industryAvgPeMap,
+      mopsSummaryStats: {
+        total_market_announcements: allAnnouncements.length,
+        watchlist_stocks_with_news_count: Object.keys(mopsByCodeMap).length,
+        watchlist_stocks_with_news_codes: Object.keys(mopsByCodeMap)
+      }
+    };
+  } catch (e) {
+    Logger.log('六合一抓取失敗：' + e.message);
+    return {
+      companyCapitalsMap: companyCapitalsMap,
+      mopsByCodeMap: {},
+      stockPeMap: {},
+      industryAvgPeMap: {},
+      mopsSummaryStats: '[數據未提供]'
+    };
+  }
+}
+
+function evaluateStockPeReasonableness(peData, industryName, industryAvgObj) {
+  if (!peData || !peData.hasRecord) {
+    return {
+      industry: industryName || '[數據未提供]',
+      stock_pe: '[數據未提供]',
+      industry_avg_pe: industryAvgObj ? industryAvgObj.avg_pe : '[數據未提供]',
+      pe_ratio_vs_industry: '[數據未提供]',
+      valuation_status: '[數據未提供]'
+    };
+  }
+
+  const stockPe = peData.pe;
+  if (stockPe === null || stockPe === undefined || stockPe <= 0) {
+    return {
+      industry: industryName || '[數據未提供]',
+      stock_pe: 'N/A (官方標註無PE/虧損)',
+      industry_avg_pe: industryAvgObj ? industryAvgObj.avg_pe : '[數據未提供]',
+      pe_ratio_vs_industry: 'N/A',
+      valuation_status: '無本益比數據（需留意基本面轉機）'
+    };
+  }
+
+  if (!industryAvgObj || !industryAvgObj.avg_pe || industryAvgObj.avg_pe <= 0) {
+    return {
+      industry: industryName || '[數據未提供]',
+      stock_pe: stockPe,
+      industry_avg_pe: '[數據未提供]',
+      pe_ratio_vs_industry: '[數據未提供]',
+      valuation_status: '本益比 ' + stockPe + ' 倍（同業基準不足）'
+    };
+  }
+
+  const ratio = Math.round((stockPe / industryAvgObj.avg_pe) * 100) / 100;
+  let status = '合理區間';
+  if (ratio < 0.85) {
+    status = '低估/具安全邊際（低於同業均值的 ' + Math.round((1 - ratio) * 100) + '%）';
+  } else if (ratio <= 1.25) {
+    status = '合理區間（貼近同業均值）';
+  } else if (ratio <= 1.60) {
+    status = '偏高/溢價反映成長（高於同業 ' + Math.round((ratio - 1) * 100) + '%）';
+  } else {
+    status = '高估/估值過熱警戒（大幅高於同業 ' + Math.round((ratio - 1) * 100) + '%）';
+  }
+
+  return {
+    industry: industryName,
+    stock_pe: stockPe,
+    industry_avg_pe: industryAvgObj.avg_pe,
+    industry_sample_count: industryAvgObj.sample_count,
+    pe_ratio_vs_industry: ratio + 'x',
+    valuation_status: status
+  };
+}
+
+function classifyMaterialInfoTags(subject) {
+  const tags = [];
+  if (/法人說明會|法說會|業績發表會|投資人會議/.test(subject)) tags.push('法說會');
+  if (/現金增資|現增|發行國內.*轉換公司債|可轉債|私募/.test(subject)) tags.push('現增/籌資稀釋警戒');
+  if (/庫藏股|買回股份/.test(subject)) tags.push('庫藏股護盤');
+  if (/處分.*資產|處分.*有價證券|處分利益/.test(subject)) tags.push('處分資產/業外');
+  if (/澄清|媒體報導|達公布注意交易資訊|自結/.test(subject)) tags.push('注意股/澄清/自結');
+  if (/財務報告|合併營收|股利|配息|配股/.test(subject)) tags.push('財報/股利');
+  if (/董事長|總經理|發言人|會計主管.*異動/.test(subject)) tags.push('高層異動');
+  return tags;
+}
+
+function writeMaterialInfoSheet(allAnnouncements) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetName = '每日重大訊息';
+  let mopsSheet = ss.getSheetByName(sheetName);
+  if (!mopsSheet) {
+    mopsSheet = ss.insertSheet(sheetName);
+  }
+
+  allAnnouncements.sort((a, b) => {
+    if (a.isWatched !== b.isWatched) return a.isWatched ? -1 : 1;
+    return String(b.speakTime).localeCompare(String(a.speakTime));
+  });
+
+  mopsSheet.clear();
+  const headers = [[
+    '關注狀態', '市場', '發言日期', '發言時間', '公司代號', '公司名稱', '事件標籤', '主旨', '符合條款', '事實發生日', '詳細說明'
+  ]];
+
+  mopsSheet.getRange('A1:K1').setValues(headers)
+    .setFontWeight('bold')
+    .setBackground('#1e3a8a')
+    .setFontColor('#ffffff')
+    .setHorizontalAlignment('center');
+
+  const rows = allAnnouncements.map(a => [
+    a.tag, a.market, a.speakDate, a.speakTime, a.code, a.name, a.eventTags, a.subject, a.clause, a.happenDate, a.description
+  ]);
+
+  mopsSheet.getRange(2, 1, rows.length, 11).setValues(rows);
+  mopsSheet.setFrozenRows(1);
+
+  const watchedCount = allAnnouncements.filter(a => a.isWatched).length;
+  if (watchedCount > 0) {
+    mopsSheet.getRange(2, 1, watchedCount, 11)
+      .setBackground('#fef3c7')
+      .setFontColor('#b91c1c')
+      .setFontWeight('bold');
+  }
+
+  mopsSheet.setColumnWidth(7, 150);
+  mopsSheet.setColumnWidth(8, 420);
+  mopsSheet.setColumnWidth(11, 550);
+}
+
+// =========================================================================
+// 「大盤盤後籌碼」17 欄歷史紀錄、動態標題解析融資、融資維持率自動推算與近 5 日趨勢解析
+// =========================================================================
+
+function parseTwseMarginSummary(marginJson) {
+  if (!marginJson || marginJson.stat !== 'OK' || !Array.isArray(marginJson.tables)) {
+    return null;
+  }
+
+  let targetTable = null;
+  let amountRow = null;
+
+  for (let i = 0; i < marginJson.tables.length; i++) {
+    const tbl = marginJson.tables[i];
+    if (tbl && Array.isArray(tbl.data)) {
+      const foundRow = tbl.data.find(r => Array.isArray(r) && String(r[0]).indexOf('融資金額') !== -1);
+      if (foundRow) {
+        targetTable = tbl;
+        amountRow = foundRow;
+        break;
+      }
+    }
+  }
+
+  if (!targetTable || !amountRow) {
+    return null;
+  }
+
+  const fields = Array.isArray(targetTable.fields) ? targetTable.fields.map(f => String(f).trim()) : [];
+  let prevIdx = fields.findIndex(f => f.indexOf('前日餘額') !== -1);
+  let todayIdx = fields.findIndex(f => f.indexOf('今日餘額') !== -1);
+
+  if (prevIdx === -1) prevIdx = fields.findIndex(f => f.indexOf('前日') !== -1);
+  if (todayIdx === -1) todayIdx = fields.findIndex(f => f.indexOf('今日') !== -1 || f.indexOf('本日') !== -1);
+  if (prevIdx === -1) prevIdx = 4;
+  if (todayIdx === -1) todayIdx = 5;
+
+  const prevBalanceK = parseNumber(amountRow[prevIdx]);
+  const todayBalanceK = parseNumber(amountRow[todayIdx]);
+
+  if (todayBalanceK <= 0) {
+    return null;
+  }
+
+  const balanceYi = Math.round((todayBalanceK / 100000) * 100) / 100;
+  const changeYi = Math.round(((todayBalanceK - prevBalanceK) / 100000) * 100) / 100;
+
+  return {
+    balanceYi: balanceYi,
+    changeYi: changeYi,
+    prevBalanceK: prevBalanceK,
+    todayBalanceK: todayBalanceK,
+    tableTitle: targetTable.title || '信用交易統計',
+    fields: fields,
+    matchedIndices: { prevIdx: prevIdx, todayIdx: todayIdx }
+  };
+}
+
+function recordMarketDailyChips(targetDateStr, twseMarketInstData) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetName = '大盤盤後籌碼';
+  let sheet = ss.getSheetByName(sheetName);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+  setupMarketChipsHeaderIfNeeded(sheet);
+
+  const formattedDate = formatDateHyphen(targetDateStr);
+  const existingTopDate = String(sheet.getRange('A2').getValue()).trim();
+  const isSameDateOverwrite = (existingTopDate === formattedDate);
+
+  const rocYear = parseInt(targetDateStr.substring(0, 4), 10) - 1911;
+  const rocDate = rocYear + '/' + targetDateStr.substring(4, 6) + '/' + targetDateStr.substring(6, 8);
+
+  const requests = [
+    {
+      url: 'https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json&date=' + targetDateStr,
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/web/stock/3insti/3insti_summary/3itrdsum_result.php?l=zh-tw&o=json&se=EW&t=D&d=' + encodeURIComponent(rocDate),
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date=' + targetDateStr + '&selectType=MS',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  const responses = UrlFetchApp.fetchAll(requests);
+
+  let taiexClose = '';
+  let taiexChange = '';
+  let twseTurnoverYi = '';
+  try {
+    const idxJson = JSON.parse(responses[0].getContentText());
+    if (idxJson.stat === 'OK' && idxJson.data) {
+      const targetRow = idxJson.data.find(r => String(r[0]).trim() === rocDate) || idxJson.data[idxJson.data.length - 1];
+      if (targetRow) {
+        twseTurnoverYi = Math.round((parseNumber(targetRow[2]) / 100000000) * 100) / 100;
+        taiexClose = parseNumber(targetRow[4]);
+        taiexChange = parseNumber(targetRow[5]);
+      }
+    }
+  } catch (e) {
+    Logger.log('解析加權指數 FMTQIK 失敗：' + e.message);
+  }
+
+  let tpexForeignYi = 0;
+  let tpexItcYi = 0;
+  let tpexDealerYi = 0;
+  let tpexTotalYi = 0;
+  try {
+    const tpexJson = JSON.parse(responses[1].getContentText());
+    const tpexRows = (tpexJson.tables && tpexJson.tables[0] && tpexJson.tables[0].data)
+      ? tpexJson.tables[0].data
+      : (tpexJson.aaData || []);
+
+    if (tpexRows.length > 0) {
+      tpexRows.forEach(r => {
+        const label = String(r[0]).trim();
+        const diffYi = Math.round((parseNumber(r[3]) / 100000000) * 100) / 100;
+
+        if (label.includes('外資及陸資') || label.includes('外資自營商')) {
+          tpexForeignYi += diffYi;
+        } else if (label.includes('投信')) {
+          tpexItcYi = diffYi;
+        } else if (label.includes('自營商(合計)') || (label === '自營商')) {
+          tpexDealerYi = diffYi;
+        } else if (label.includes('合計')) {
+          tpexTotalYi = diffYi;
+        }
+      });
+      tpexForeignYi = Math.round(tpexForeignYi * 100) / 100;
+    }
+  } catch (e) {
+    Logger.log('解析上櫃三大法人失敗：' + e.message);
+  }
+
+  let marginBalanceYi = '';
+  let marginChangeYi = '';
+  try {
+    const marginJson = JSON.parse(responses[2].getContentText());
+    const parsedMargin = parseTwseMarginSummary(marginJson);
+    if (parsedMargin) {
+      marginBalanceYi = parsedMargin.balanceYi;
+      marginChangeYi = parsedMargin.changeYi;
+    } else {
+      Logger.log(formattedDate + ' 大盤融資統計尚未公布（若於 21:00 前執行屬正常現象，將由晚間排程補齊）。');
+    }
+  } catch (e) {
+    Logger.log('解析大盤融資餘額 MI_MARGN 失敗：' + e.message);
+  }
+
+  const prevRowIndex = isSameDateOverwrite ? 3 : 2;
+  let estMarginRatio = '';
+  if (isSameDateOverwrite) {
+    const existingP2 = sheet.getRange('P2').getValue();
+    if (existingP2 !== '' && !isNaN(Number(existingP2)) && Number(existingP2) > 0) {
+      estMarginRatio = Number(existingP2);
+    }
+  }
+  if (estMarginRatio === '') {
+    estMarginRatio = calcEstimatedMarginRatioFromRow(sheet, prevRowIndex, taiexClose);
+  }
+
+  const twseForeignYi = twseMarketInstData.foreign_yi || 0;
+  const twseItcYi = twseMarketInstData.itc_yi || 0;
+  const twseDealerPropYi = twseMarketInstData.dealer_prop_yi || 0;
+  const twseDealerHedgeYi = twseMarketInstData.dealer_hedge_yi || 0;
+  const twseTotalYi = twseMarketInstData.total_inst_yi || 0;
+  const updatedAt = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+
+  const rowValues = [[
+    formattedDate,
+    taiexClose,
+    taiexChange,
+    twseTurnoverYi,
+    twseForeignYi,
+    twseItcYi,
+    twseDealerPropYi,
+    twseDealerHedgeYi,
+    twseTotalYi,
+    tpexForeignYi,
+    tpexItcYi,
+    tpexDealerYi,
+    tpexTotalYi,
+    marginBalanceYi,
+    marginChangeYi,
+    estMarginRatio,
+    updatedAt
+  ]];
+
+  if (!isSameDateOverwrite) {
+    sheet.insertRowBefore(2);
+  }
+  sheet.getRange(2, 1, 1, 17).setValues(rowValues);
+
+  sheet.getRange(2, 3, 1, 11).setNumberFormat('+#,##0.00;-#,##0.00;0.00');
+  sheet.getRange(2, 14, 1, 1).setNumberFormat('#,##0.00');
+  sheet.getRange(2, 15, 1, 1).setNumberFormat('+#,##0.00;-#,##0.00;0.00');
+  sheet.getRange(2, 16, 1, 1).setNumberFormat('0.00');
+
+  Logger.log('已將 ' + formattedDate + ' 大盤籌碼寫入工作表「' + sheetName + '」第 2 列。');
+}
+
+function calcEstimatedMarginRatioFromRow(sheet, refRowIndex, todayTaiexClose) {
+  if (!todayTaiexClose || sheet.getLastRow() < refRowIndex) return '';
+  const prevTaiexClose = Number(sheet.getRange(refRowIndex, 2).getValue());
+  const prevRatio = Number(sheet.getRange(refRowIndex, 16).getValue());
+
+  if (prevTaiexClose > 0 && prevRatio > 0) {
+    const estRatio = prevRatio * (todayTaiexClose / prevTaiexClose);
+    return Math.round(estRatio * 100) / 100;
+  }
+  return '';
+}
+
+function setupMarketChipsHeaderIfNeeded(sheet) {
+  const firstCell = String(sheet.getRange('A1').getValue()).trim();
+  const colPHeader = String(sheet.getRange('P1').getValue()).trim();
+  const colQHeader = String(sheet.getRange('Q1').getValue()).trim();
+
+  if (firstCell === '交易日期' && colPHeader === '大盤融資維持率(%)' && colQHeader === '系統寫入時間') {
+    return;
+  }
+
+  const headers = [[
+    '交易日期', '加權指數', '漲跌點數', '上市成交金額(億)',
+    '上市外資(億)', '上市投信(億)', '上市自營-自行(億)', '上市自營-避險(億)', '上市法人合計(億)',
+    '上櫃外資(億)', '上櫃投信(億)', '上櫃自營商(億)', '上櫃法人合計(億)',
+    '上市融資餘額(億)', '上市融資增減(億)', '大盤融資維持率(%)', '系統寫入時間'
+  ]];
+
+  sheet.getRange('A1:Q1').setValues(headers)
+    .setFontWeight('bold')
+    .setBackground('#1e3a8a')
+    .setFontColor('#ffffff')
+    .setHorizontalAlignment('center');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 17);
+
+  const instRange = sheet.getRange('C2:M1000');
+  const marginDiffRange = sheet.getRange('O2:O1000');
+
+  const rulePositive = SpreadsheetApp.newConditionalFormatRule()
+    .whenNumberGreaterThan(0)
+    .setFontColor('#dc2626')
+    .setBold(true)
+    .setRanges([instRange, marginDiffRange])
+    .build();
+
+  const ruleNegative = SpreadsheetApp.newConditionalFormatRule()
+    .whenNumberLessThan(0)
+    .setFontColor('#16a34a')
+    .setBold(true)
+    .setRanges([instRange, marginDiffRange])
+    .build();
+
+  sheet.setConditionalFormatRules([rulePositive, ruleNegative]);
+}
+
+function getRecent5DaysMarketTrend() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('大盤盤後籌碼');
+  if (!sheet || sheet.getLastRow() < 2) {
+    return '[數據未提供]';
+  }
+
+  const fetchRowsCount = Math.min(6, sheet.getLastRow() - 1);
+  const rows = sheet.getRange(2, 1, fetchRowsCount, 16).getValues();
+
+  const allHistory = rows.map(r => {
+    const dateStr = r[0] instanceof Date
+      ? Utilities.formatDate(r[0], 'Asia/Taipei', 'yyyy-MM-dd')
+      : String(r[0]).trim();
+
+    const hasMarginBalance = r[13] !== '' && r[13] !== null && !isNaN(Number(r[13])) && Number(r[13]) > 0;
+    const hasMarginChange = r[14] !== '' && r[14] !== null && !isNaN(Number(r[14]));
+    const hasMarginRatio = r[15] !== '' && r[15] !== null && !isNaN(Number(r[15])) && Number(r[15]) > 0;
+
+    return {
+      date: dateStr,
+      taiex_close: Number(r[1]) || 0,
+      taiex_change: Number(r[2]) || 0,
+      twse_turnover_yi: Number(r[3]) || 0,
+      twse_foreign_yi: Number(r[4]) || 0,
+      twse_itc_yi: Number(r[5]) || 0,
+      twse_total_yi: Number(r[8]) || 0,
+      tpex_foreign_yi: Number(r[9]) || 0,
+      tpex_itc_yi: Number(r[10]) || 0,
+      tpex_total_yi: Number(r[12]) || 0,
+      twse_margin_balance_yi: hasMarginBalance ? Number(r[13]) : '[數據未提供]',
+      twse_margin_change_yi: hasMarginChange ? Number(r[14]) : '[數據未提供]',
+      twse_margin_maintenance_ratio_pct: hasMarginRatio ? Number(r[15]) : '[數據未提供]'
+    };
+  });
+
+  const history5d = allHistory.slice(0, 5);
+
+  const calcStreak = (arr, key) => {
+    const validArr = arr.filter(d => typeof d[key] === 'number');
+    if (validArr.length === 0 || validArr[0][key] === 0) return 0;
+    const isPositive = validArr[0][key] > 0;
+    let streak = 0;
+    for (let i = 0; i < validArr.length; i++) {
+      const val = validArr[i][key];
+      if (isPositive && val > 0) streak++;
+      else if (!isPositive && val < 0) streak--;
+      else break;
+    }
+    return streak;
+  };
+
+  const sumValid = (arr, key) => {
+    const validArr = arr.filter(d => typeof d[key] === 'number');
+    if (validArr.length === 0) return '[數據未提供]';
+    return Math.round(validArr.reduce((acc, d) => acc + d[key], 0) * 100) / 100;
+  };
+
+  const validMarginDays = allHistory.filter(d => typeof d.twse_margin_balance_yi === 'number').slice(0, 5);
+  const latestValidMargin = validMarginDays.length > 0 ? validMarginDays[0] : null;
+  const latestValidRatio = allHistory.find(d => typeof d.twse_margin_maintenance_ratio_pct === 'number');
+
+  const isTodayMarginPending = history5d.length > 0 && typeof history5d[0].twse_margin_balance_yi !== 'number';
+  const marginDataNote = latestValidMargin
+    ? (isTodayMarginPending
+        ? '今日融資尚待21:00公布，以下沿用前一交易日(' + latestValidMargin.date + ')最新統計'
+        : '已更新至當日(' + latestValidMargin.date + ')最新統計')
+    : '尚無歷史融資紀錄';
+
+  return {
+    days_recorded: history5d.length,
+    twse_foreign_streak_days: calcStreak(history5d, 'twse_foreign_yi'),
+    twse_foreign_5d_sum_yi: sumValid(history5d, 'twse_foreign_yi'),
+    twse_itc_streak_days: calcStreak(history5d, 'twse_itc_yi'),
+    twse_itc_5d_sum_yi: sumValid(history5d, 'twse_itc_yi'),
+    tpex_foreign_streak_days: calcStreak(history5d, 'tpex_foreign_yi'),
+    tpex_foreign_5d_sum_yi: sumValid(history5d, 'tpex_foreign_yi'),
+    tpex_itc_streak_days: calcStreak(history5d, 'tpex_itc_yi'),
+    tpex_itc_5d_sum_yi: sumValid(history5d, 'tpex_itc_yi'),
+    latest_twse_margin_data_date: latestValidMargin ? latestValidMargin.date : '[數據未提供]',
+    latest_twse_margin_status: marginDataNote,
+    latest_twse_margin_balance_yi: latestValidMargin ? latestValidMargin.twse_margin_balance_yi : '[數據未提供]',
+    latest_twse_margin_change_yi: (latestValidMargin && typeof latestValidMargin.twse_margin_change_yi === 'number')
+      ? latestValidMargin.twse_margin_change_yi
+      : '[數據未提供]',
+    twse_margin_streak_days: calcStreak(validMarginDays, 'twse_margin_change_yi'),
+    twse_margin_5d_sum_yi: sumValid(validMarginDays, 'twse_margin_change_yi'),
+    latest_twse_margin_maintenance_ratio_pct: latestValidRatio ? latestValidRatio.twse_margin_maintenance_ratio_pct : '[數據未提供]',
+    recent_5d_daily_log: history5d
+  };
+}
+
+/**
+ * 【晚間 21:00 輕量融資補齊器】
+ */
+function updateTodayMarginOnly() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+  const marginSheet = ss.getSheetByName('大盤盤後籌碼');
+
+  if (!marginSheet || marginSheet.getLastRow() < 2) {
+    Logger.log('找不到「大盤盤後籌碼」工作表或尚無任何交易日紀錄，略過晚間融資補齊。');
+    return;
+  }
+
+  let targetDateStr = controlSheet ? String(controlSheet.getRange('B1').getValue()).trim() : '';
+  const isManualDate = Boolean(targetDateStr);
+  if (!targetDateStr) {
+    targetDateStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMdd');
+  }
+
+  const targetDateObj = new Date(
+    parseInt(targetDateStr.substring(0, 4), 10),
+    parseInt(targetDateStr.substring(4, 6), 10) - 1,
+    parseInt(targetDateStr.substring(6, 8), 10)
+  );
+  const dow = targetDateObj.getDay();
+  if (!isManualDate && (dow === 0 || dow === 6)) {
+    Logger.log(formatDateHyphen(targetDateStr) + ' 為週末休市日，靜默結束。');
+    return;
+  }
+
+  const formattedDate = formatDateHyphen(targetDateStr);
+  const searchRows = Math.min(10, marginSheet.getLastRow() - 1);
+  const dateValues = marginSheet.getRange(2, 1, searchRows, 1).getValues();
+  let targetRowIndex = -1;
+
+  for (let i = 0; i < dateValues.length; i++) {
+    const cellVal = dateValues[i][0];
+    const cellDateStr = cellVal instanceof Date
+      ? Utilities.formatDate(cellVal, 'Asia/Taipei', 'yyyy-MM-dd')
+      : String(cellVal).trim();
+
+    if (cellDateStr === formattedDate) {
+      targetRowIndex = i + 2;
+      break;
+    }
+  }
+
+  if (targetRowIndex === -1) {
+    Logger.log('「大盤盤後籌碼」工作表中找不到 ' + formattedDate + ' 的紀錄，略過補齊。');
+    return;
+  }
+
+  const url = 'https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date=' + targetDateStr + '&selectType=MS';
+  const response = UrlFetchApp.fetch(url, {
+    muteHttpExceptions: true,
+    headers: { 'User-Agent': 'Mozilla/5.0' }
+  });
+
+  if (response.getResponseCode() !== 200) {
+    Logger.log('證交所 MI_MARGN 回應異常：HTTP ' + response.getResponseCode());
+    return;
+  }
+
+  const marginJson = JSON.parse(response.getContentText());
+  const parsedMargin = parseTwseMarginSummary(marginJson);
+  if (!parsedMargin) {
+    Logger.log(formattedDate + ' 證交所大盤融資統計尚未公布或無法解析。');
+    return;
+  }
+
+  const updatedAt = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+
+  let currentRatio = marginSheet.getRange(targetRowIndex, 16).getValue();
+  if (currentRatio === '' || isNaN(Number(currentRatio)) || Number(currentRatio) <= 0) {
+    const todayTaiexClose = Number(marginSheet.getRange(targetRowIndex, 2).getValue());
+    currentRatio = calcEstimatedMarginRatioFromRow(marginSheet, targetRowIndex + 1, todayTaiexClose);
+  }
+
+  marginSheet.getRange(targetRowIndex, 14, 1, 4).setValues([[
+    parsedMargin.balanceYi,
+    parsedMargin.changeYi,
+    currentRatio,
+    updatedAt + ' (融資補齊)'
+  ]]);
+
+  marginSheet.getRange(targetRowIndex, 14, 1, 1).setNumberFormat('#,##0.00');
+  marginSheet.getRange(targetRowIndex, 15, 1, 1).setNumberFormat('+#,##0.00;-#,##0.00;0.00');
+  marginSheet.getRange(targetRowIndex, 16, 1, 1).setNumberFormat('0.00');
+
+  Logger.log('✅ 成功補齊 ' + formattedDate + ' 大盤融資數據：餘額 ' + parsedMargin.balanceYi + ' 億，增減 ' + (parsedMargin.changeYi >= 0 ? '+' : '') + parsedMargin.changeYi + ' 億');
+}
+
+// =========================================================================
+// Gemini 動態備援與指數退避重試模組
+// =========================================================================
+
+function callGeminiWithRetryAndFallback(apiKey, primaryModels, requestBody) {
+  const dynamicModels = fetchAvailableModelNames(apiKey);
+  const allModels = [...new Set([...primaryModels, ...dynamicModels])];
+  
+  Logger.log('本次可用模型候補順序：' + allModels.join(' -> '));
+  let lastErrorMsg = '';
+
+  for (const modelName of allModels) {
+    const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(apiKey);
+    const maxAttempts = primaryModels.includes(modelName) ? 3 : 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      Logger.log('呼叫模型 [' + modelName + ']（第 ' + attempt + '/' + maxAttempts + ' 次嘗試）...');
+
+      const response = UrlFetchApp.fetch(endpoint, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(requestBody),
+        muteHttpExceptions: true
+      });
+
+      const code = response.getResponseCode();
+      const text = response.getContentText();
+
+      if (code === 200) {
+        const resultJson = JSON.parse(text);
+        const outputText = resultJson.candidates &&
+                           resultJson.candidates[0] &&
+                           resultJson.candidates[0].content &&
+                           resultJson.candidates[0].content.parts &&
+                           resultJson.candidates[0].content.parts[0].text;
+        if (outputText) {
+          Logger.log('模型 [' + modelName + '] 成功產出報告！');
+          return outputText;
+        }
+      }
+
+      lastErrorMsg = '[' + modelName + '] HTTP ' + code + ': ' + text;
+      Logger.log('嘗試失敗 -> ' + lastErrorMsg);
+
+      if (code === 503 || code === 429) {
+        if (attempt < maxAttempts) {
+          const waitMs = attempt * 3000;
+          Utilities.sleep(waitMs);
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  throw new Error('所有可用模型皆呼叫失敗，最後錯誤訊息：' + lastErrorMsg);
+}
+
+function fetchAvailableModelNames(apiKey) {
+  try {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(apiKey);
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return [];
+
+    const data = JSON.parse(res.getContentText());
+    if (!data.models) return [];
+
+    const validKeywords = ['hydrogen', 'neon', 'argon', 'carbon', 'flash', 'pro'];
+
+    return data.models
+      .filter(m => m.supportedGenerationMethods && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => m.name.replace('models/', ''))
+      .filter(name => validKeywords.some(kw => name.includes(kw)) && !name.includes('image') && !name.includes('audio') && !name.includes('tts') && !name.includes('live'))
+      .sort((a, b) => {
+        const score = (n) => {
+          if (n.includes('hydrogen')) return 12;
+          if (n.includes('flash') && !n.includes('lite')) return 10;
+          if (n.includes('neon') || n.includes('pro') || n.includes('argon')) return 7;
+          return 4;
+        };
+        return score(b) - score(a);
+      });
+  } catch (e) {
+    Logger.log('動態取得模型清單失敗：' + e.message);
+    return [];
+  }
+}
+
+// =========================================================================
+// 平行抓數與量化指標計算核心函式（相容櫃買中心新版 dailyTrade）
+// =========================================================================
+
+function batchFetchYahooStocksParallel(stockCodes, targetDateStr) {
+  if (stockCodes.length === 0) return {};
+
+  const targetYear = parseInt(targetDateStr.substring(0, 4), 10);
+  const targetMonth = parseInt(targetDateStr.substring(4, 6), 10) - 1;
+  const targetDay = parseInt(targetDateStr.substring(6, 8), 10);
+  const period2 = Math.floor(new Date(targetYear, targetMonth, targetDay, 23, 59, 59).getTime() / 1000);
+  const period1 = period2 - (45 * 24 * 60 * 60);
+
+  const requests = [];
+  const metaList = [];
+
+  stockCodes.forEach(code => {
+    [
+      { suffix: '.TW', marketType: 'TWSE', marketLabel: '上市' },
+      { suffix: '.TWO', marketType: 'TPEx', marketLabel: '上櫃' }
+    ].forEach(m => {
+      const symbol = code + m.suffix;
+      requests.push({
+        url: 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(symbol) + '?period1=' + period1 + '&period2=' + period2 + '&interval=1d',
+        muteHttpExceptions: true,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      metaList.push({ code: code, marketType: m.marketType, marketLabel: m.marketLabel, suffix: m.suffix });
+    });
+  });
+
+  const responses = UrlFetchApp.fetchAll(requests);
+  const resultMap = {};
+
+  responses.forEach((res, idx) => {
+    const meta = metaList[idx];
+    if (resultMap[meta.code]) return;
+    if (res.getResponseCode() !== 200) return;
+
+    try {
+      const json = JSON.parse(res.getContentText());
+      const result = json.chart && json.chart.result && json.chart.result[0];
+      if (!result || !result.timestamp || !result.indicators || !result.indicators.quote) return;
+
+      const timestamps = result.timestamp;
+      const quote = result.indicators.quote[0];
+      const validDays = [];
+
+      for (let i = 0; i < timestamps.length; i++) {
+        if (quote.close[i] !== null && quote.close[i] !== undefined) {
+          const dStr = Utilities.formatDate(new Date(timestamps[i] * 1000), 'Asia/Taipei', 'yyyyMMdd');
+          if (dStr <= targetDateStr) {
+            validDays.push({
+              date: dStr,
+              close: Math.round(quote.close[i] * 100) / 100,
+              volumeLots: Math.round((quote.volume[i] || 0) / 1000)
+            });
+          }
+        }
+      }
+
+      if (validDays.length === 0) return;
+
+      const latest = validDays[validDays.length - 1];
+      const prevClose = validDays.length >= 2 ? validDays[validDays.length - 2].close : latest.close;
+      const changePct = prevClose > 0 ? Math.round(((latest.close - prevClose) / prevClose) * 10000) / 100 : 0;
+
+      const slice20 = validDays.slice(-20);
+      let ma20 = null;
+      let bias20Pct = null;
+      if (slice20.length >= 20) {
+        const sum20 = slice20.reduce((acc, d) => acc + d.close, 0);
+        ma20 = Math.round((sum20 / 20) * 100) / 100;
+        bias20Pct = Math.round(((latest.close - ma20) / ma20) * 10000) / 100;
+      }
+
+      resultMap[meta.code] = {
+        market_type: meta.marketType,
+        market_label: meta.marketLabel,
+        name: (result.meta && result.meta.shortName) ? result.meta.shortName : meta.code,
+        trade_date: formatDateHyphen(latest.date),
+        close_price: latest.close,
+        change_pct: (changePct >= 0 ? '+' : '') + changePct + '%',
+        volume_lots: latest.volumeLots,
+        ma20_price: ma20 || '[數據不足20日]',
+        bias_20ma_pct: bias20Pct !== null ? bias20Pct : '[數據不足20日]'
+      };
+    } catch (e) {
+      Logger.log('解析 ' + meta.code + meta.suffix + ' 失敗：' + e.message);
+    }
+  });
+
+  return resultMap;
+}
+
+function batchFetchMarketChipsParallel(targetDateStr, needTwse, needTpex) {
+  const cache = { TWSE: {}, TPEx: {} };
+  if (!needTwse && !needTpex) return cache;
+
+  let checkDate = new Date(
+    parseInt(targetDateStr.substring(0, 4), 10),
+    parseInt(targetDateStr.substring(4, 6), 10) - 1,
+    parseInt(targetDateStr.substring(6, 8), 10)
+  );
+
+  const candidateDates = [];
+  for (let i = 0; i < 12; i++) {
+    const dow = checkDate.getDay();
+    if (dow !== 0 && dow !== 6) {
+      candidateDates.push(Utilities.formatDate(checkDate, 'Asia/Taipei', 'yyyyMMdd'));
+    }
+    checkDate.setDate(checkDate.getDate() - 1);
+  }
+
+  const requests = [];
+  const metaList = [];
+
+  candidateDates.forEach(dStr => {
+    if (needTwse) {
+      requests.push({
+        url: 'https://www.twse.com.tw/rwd/zh/fund/T86?response=json&date=' + dStr + '&selectType=ALLBUT0999',
+        muteHttpExceptions: true,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      metaList.push({ market: 'TWSE', date: dStr });
+    }
+    if (needTpex) {
+      const slashDate = dStr.substring(0, 4) + '/' + dStr.substring(4, 6) + '/' + dStr.substring(6, 8);
+      requests.push({
+        url: 'https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date=' + encodeURIComponent(slashDate) + '&id=&response=json',
+        muteHttpExceptions: true,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      metaList.push({ market: 'TPEx', date: dStr });
+    }
+  });
+
+  if (Date.now() - START_TIME_MS > MAX_EXECUTION_MS) {
+    Logger.log('已達時間預算上限，提前結束抓數');
+    return cache;
+  }
+
+  const responses = UrlFetchApp.fetchAll(requests);
+
+  responses.forEach((res, idx) => {
+    const meta = metaList[idx];
+    if (res.getResponseCode() !== 200) return;
+
+    try {
+      const json = JSON.parse(res.getContentText());
+      const dayMap = {};
+
+      if (meta.market === 'TWSE' && json.stat === 'OK' && json.data) {
+        json.data.forEach(r => {
+          dayMap[String(r[0]).trim()] = {
+            foreign_lots: Math.round(parseNumber(r[4]) / 1000),
+            itc_lots: Math.round(parseNumber(r[10]) / 1000),
+            dealer_lots: Math.round(parseNumber(r[11]) / 1000)
+          };
+        });
+        cache.TWSE[meta.date] = dayMap;
+      } else if (meta.market === 'TPEx') {
+        const tpexRows = (json.tables && json.tables[0] && json.tables[0].data)
+          ? json.tables[0].data
+          : (json.aaData || []);
+
+        if (tpexRows.length > 0) {
+          tpexRows.forEach(r => {
+            const code = String(r[0]).trim();
+            const foreignShares = parseNumber(r[10]) || (parseNumber(r[4]) + parseNumber(r[7]));
+            const itcShares = parseNumber(r[13]);
+            const dealerShares = parseNumber(r[22]);
+
+            dayMap[code] = {
+              foreign_lots: Math.round(foreignShares / 1000),
+              itc_lots: Math.round(itcShares / 1000),
+              dealer_lots: Math.round(dealerShares / 1000)
+            };
+          });
+          cache.TPEx[meta.date] = dayMap;
+        }
+      }
+    } catch (e) {
+      Logger.log('解析 ' + meta.market + ' ' + meta.date + ' 法人表失敗：' + e.message);
+    }
+  });
+
+  return cache;
+}
+
+function computeStockChipMetricsFromCache(stockCode, marketType, chipCache, todayVolumeLots, totalIssuedLots) {
+  const marketDates = Object.keys(chipCache[marketType]).sort().reverse();
+  const history = [];
+
+  for (const dStr of marketDates) {
+    const record = chipCache[marketType][dStr][stockCode];
+    if (record) {
+      history.push({
+        date: formatDateHyphen(dStr),
+        foreign_lots: record.foreign_lots,
+        itc_lots: record.itc_lots,
+        dealer_lots: record.dealer_lots
+      });
+    }
+  }
+
+  if (history.length === 0) return null;
+
+  const todayData = history[0];
+  let itcStreak = 0;
+  if (todayData.itc_lots > 0) {
+    for (const day of history) {
+      if (day.itc_lots > 0) itcStreak++;
+      else break;
+    }
+  } else if (todayData.itc_lots < 0) {
+    for (const day of history) {
+      if (day.itc_lots < 0) itcStreak--;
+      else break;
+    }
+  }
+
+  const last5Days = history.slice(0, 5);
+  const itc5dSumLots = last5Days.reduce((sum, d) => sum + d.itc_lots, 0);
+  const itcVolumeRatioPct = (todayVolumeLots > 0 && todayData.itc_lots > 0)
+    ? Math.round((todayData.itc_lots / todayVolumeLots) * 10000) / 100
+    : 0;
+  const itc5dCapitalRatioPct = (totalIssuedLots > 0)
+    ? Math.round((itc5dSumLots / totalIssuedLots) * 10000) / 100
+    : '[數據未提供]';
+
+  return {
+    today_foreign_net_lots: todayData.foreign_lots,
+    today_itc_net_lots: todayData.itc_lots,
+    today_dealer_net_lots: todayData.dealer_lots,
+    itc_consecutive_days: itcStreak,
+    itc_5d_cumulative_lots: itc5dSumLots,
+    itc_volume_ratio_pct: itcVolumeRatioPct,
+    itc_5d_capital_ratio_pct: itc5dCapitalRatioPct,
+    recent_5d_log: last5Days
+  };
+}
+
+function fetchMarketInstitutional(dateStr) {
+  const url = 'https://www.twse.com.tw/rwd/zh/fund/BFI82U?response=json&dayDate=' + dateStr;
+  try {
+    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (response.getResponseCode() !== 200) return null;
+    const res = JSON.parse(response.getContentText());
+    if (!res || res.stat !== 'OK' || !res.data) return null;
+
+    const summary = {};
+    res.data.forEach(row => {
+      const name = row[0].trim();
+      const diffYi = Math.round((parseNumber(row[3]) / 100000000) * 100) / 100;
+      if (name.includes('自營商(自行買賣)')) summary.dealer_prop_yi = diffYi;
+      else if (name.includes('自營商(避險)')) summary.dealer_hedge_yi = diffYi;
+      else if (name.includes('投信')) summary.itc_yi = diffYi;
+      else if (name.includes('外資及陸資')) summary.foreign_yi = diffYi;
+      else if (name.includes('合計')) summary.total_inst_yi = diffYi;
+    });
+    return summary;
+  } catch (e) {
+    return null;
+  }
+}
+
+// =========================================================================
+// 三層精準冠軍擷取、Gmail HTML、Telegram 與 LINE 單則精華推播模組
+// =========================================================================
+
+function extractChampionStockFromReport(markdownReport, watchlistStocks) {
+  if (!markdownReport) return '無明確首選';
+
+  const lines = markdownReport.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const cleanLine = lines[i].replace(/\*\*/g, '').replace(/[\[\]]/g, '').trim();
+    if (cleanLine.indexOf('首選冠軍') !== -1) {
+      const match = cleanLine.match(/首選冠軍\s*[：:]\s*([0-9]{4,6}\s*[^\s（\(\|\n\-—]+)/);
+      if (match && match[1]) {
+        return match[1].trim().substring(0, 22);
+      }
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line.startsWith('|') && line.endsWith('|')) {
+      const cells = line.split('|').slice(1, -1).map(c => c.replace(/\*\*/g, '').replace(/[\[\]]/g, '').trim());
+      if (cells[0] === '1' && cells[1]) {
+        const rank1Stock = cells[1].split(/[（\(]/)[0].trim();
+        if (rank1Stock) {
+          return rank1Stock.substring(0, 22);
+        }
+      }
+    }
+  }
+
+  if (watchlistStocks && watchlistStocks.length > 0) {
+    for (let i = 0; i < watchlistStocks.length; i++) {
+      const stock = watchlistStocks[i];
+      if (markdownReport.indexOf(stock.code) !== -1) {
+        return (stock.code + ' ' + stock.name).substring(0, 20);
+      }
+    }
+  }
+
+  return '無明確首選';
+}
+
+function sendReportEmail(analysisDate, championStock, totalCount, markdownReport, sheetUrl) {
+  const recipientEmail = Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
+  if (!recipientEmail) {
+    Logger.log('無法自動取得收件人信箱，請在 sendReportEmail 中手動指定 recipientEmail');
+    return;
+  }
+
+  const subject = '📊 [台股盤後] ' + analysisDate + ' 🏆首選：' + championStock + ' (共' + totalCount + '檔評比)';
+  const htmlContent = convertMarkdownToEmailHtml(markdownReport, sheetUrl);
+
+  MailApp.sendEmail({
+    to: recipientEmail,
+    subject: subject,
+    body: markdownReport,
+    htmlBody: htmlContent
+  });
+
+  Logger.log('已成功寄出盤後報告至 Gmail：' + recipientEmail + '，主旨：' + subject);
+}
+
+function sendTelegramReport(analysisDate, championStock, totalCount, markdownReport, sheetUrl) {
+  const props = PropertiesService.getScriptProperties();
+  const botToken = props.getProperty('TELEGRAM_BOT_TOKEN');
+  const chatId = props.getProperty('TELEGRAM_CHAT_ID');
+
+  if (!botToken || !chatId) {
+    Logger.log('尚未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，略過 Telegram 推播。');
+    return;
+  }
+
+  const headerHtml = '📊 <b>【台股盤後雙軌量化快報】 ' + escapeHtmlForTelegram(analysisDate) + '</b>\n' +
+                     '🏆 <b>今日首選冠軍：' + escapeHtmlForTelegram(championStock) + '</b>（共 ' + totalCount + ' 檔評比）\n' +
+                     '━━━━━━━━━━━━━━━━━━\n\n';
+
+  const bodyHtml = convertMarkdownToTelegramHtml(markdownReport);
+  const footerHtml = '\n\n━━━━━━━━━━━━━━━━━━\n🔗 <a href="' + sheetUrl + '">開啟 Google 試算表查看完整歷史紀錄</a>';
+
+  const fullMessageHtml = headerHtml + bodyHtml + footerHtml;
+  const chunks = splitTextSafely(fullMessageHtml, 3800);
+  const endpoint = 'https://api.telegram.org/bot' + encodeURIComponent(botToken) + '/sendMessage';
+
+  chunks.forEach((chunk, index) => {
+    const payload = {
+      chat_id: chatId,
+      text: chunk,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    };
+
+    const res = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    });
+
+    if (res.getResponseCode() !== 200) {
+      Logger.log('Telegram HTML 模式發送失敗 (第 ' + (index + 1) + ' 段)：' + res.getContentText() + '，切換純文字備援重送...');
+      const fallbackPayload = {
+        chat_id: chatId,
+        text: chunk.replace(/<[^>]+>/g, ''),
+        disable_web_page_preview: true
+      };
+      UrlFetchApp.fetch(endpoint, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(fallbackPayload),
+        muteHttpExceptions: true
+      });
+    } else {
+      Logger.log('Telegram 推播成功（第 ' + (index + 1) + '/' + chunks.length + ' 段）');
+    }
+
+    if (chunks.length > 1) Utilities.sleep(500);
+  });
+}
+
+function convertMarkdownToTelegramHtml(mdText) {
+  const lines = mdText.split('\n');
+  const outLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    if (line.startsWith('📊')) continue;
+
+    if (line.startsWith('|') && line.endsWith('|')) {
+      if (line.replace(/[\|\-\:\s]/g, '') === '') continue;
+      const cells = line.split('|').slice(1, -1).map(c => c.trim());
+      if (cells[0] === '排名') continue;
+
+      const rank   = escapeHtmlForTelegram(cells[0] || '');
+      const stock  = escapeHtmlForTelegram((cells[1] || '').replace(/\*\*/g, ''));
+      const source = escapeHtmlForTelegram((cells[2] || '').replace(/\*\*/g, ''));
+      const peInfo = escapeHtmlForTelegram((cells[4] || '').replace(/\*\*/g, ''));
+      const price  = escapeHtmlForTelegram((cells[5] || '').replace(/\*\*/g, ''));
+      const bias   = escapeHtmlForTelegram((cells[6] || '').replace(/\*\*/g, ''));
+      const streak = escapeHtmlForTelegram((cells[7] || '').replace(/\*\*/g, ''));
+      const ratio  = escapeHtmlForTelegram((cells[8] || '').replace(/\*\*/g, ''));
+      const grade  = escapeHtmlForTelegram((cells[10] || '').replace(/\*\*/g, ''));
+      const note   = escapeHtmlForTelegram((cells[11] || '').replace(/\*\*/g, ''));
+
+      outLines.push(
+        '<b>#' + rank + ' ' + stock + '</b> [' + source + '] 【' + grade + '】\n' +
+        '   • 價位：' + price + '（乖離 ' + bias + '）｜PE：' + peInfo + '\n' +
+        '   • 投信：' + streak + '｜' + ratio + '\n' +
+        '   • 診斷：' + note
+      );
+      continue;
+    }
+
+    if (line.startsWith('### ')) {
+      const titleText = escapeHtmlForTelegram(line.substring(4).replace(/\*\*/g, ''));
+      outLines.push('\n<b>📌 ' + titleText + '</b>');
+      continue;
+    }
+
+    let escaped = escapeHtmlForTelegram(line);
+    escaped = escaped.replace(/\*\*(.*?)\*\*/g, '<b>$1</b>');
+    outLines.push(escaped);
+  }
+
+  return outLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function sendLinePostMarketReport(analysisDate, championStock, totalCount, markdownReport, sheetUrl) {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('LINE_CHANNEL_ACCESS_TOKEN');
+  const userId = props.getProperty('LINE_USER_ID');
+
+  if (!token || !userId) {
+    Logger.log('尚未設定 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID，略過 LINE 盤後精華推播。');
+    return;
+  }
+
+  const headerText = '📊【台股盤後量化精華快報】 ' + analysisDate + '\n' +
+                     '🏆 今日首選冠軍：' + championStock + '（共 ' + totalCount + ' 檔評比）\n' +
+                     '━━━━━━━━━━━━━━━━\n\n';
+
+  const digestBody = convertMarkdownToLineDigest(markdownReport);
+  const footerText = '\n\n━━━━━━━━━━━━━━━━\n📄 完整 16 檔明細與避雷清單已寄至 Gmail\n🔗 試算表：' + sheetUrl;
+
+  const maxBodyLen = 4500 - headerText.length - footerText.length;
+  const safeBody = digestBody.length > maxBodyLen
+    ? (digestBody.substring(0, maxBodyLen) + '\n...(其餘明細請見 Gmail 完整報告)')
+    : digestBody;
+
+  const fullMessage = headerText + safeBody + footerText;
+  const ok = sendLinePushMessage(fullMessage);
+
+  if (ok) {
+    Logger.log('✅ LINE 盤後精華摘要推播成功（單則 1 額度，總字數：' + fullMessage.length + ' 字）');
+  } else {
+    Logger.log('❌ LINE 盤後精華摘要推播失敗，請檢查執行日誌。');
+  }
+}
+
+function convertMarkdownToLineDigest(mdText) {
+  const lines = mdText.split('\n');
+  const outLines = [];
+  let currentSection = 0;
+  let tableRowCount = 0;
+  let omittedTableRows = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    if (line.startsWith('📊')) continue;
+
+    if (line.startsWith('### ')) {
+      const titleText = line.substring(4).replace(/\*\*/g, '').trim();
+      if (titleText.startsWith('1.')) currentSection = 1;
+      else if (titleText.startsWith('2.')) currentSection = 2;
+      else if (titleText.startsWith('3.')) {
+        currentSection = 3;
+        outLines.push('\n【3. 量化評比前 5 強精選】');
+        continue;
+      } else if (titleText.startsWith('4.')) {
+        currentSection = 4;
+        outLines.push('\n【4. 觀察股當日重大訊息掃描】');
+        continue;
+      } else {
+        currentSection = 99;
+      }
+      outLines.push('\n【' + titleText + '】');
+      continue;
+    }
+
+    if (currentSection === 3 && line.startsWith('|') && line.endsWith('|')) {
+      if (line.replace(/[\|\-\:\s]/g, '') === '') continue;
+      const cells = line.split('|').slice(1, -1).map(c => c.replace(/\*\*/g, '').trim());
+      if (cells[0] === '排名') continue;
+
+      tableRowCount++;
+      if (tableRowCount <= 5) {
+        const rank   = cells[0] || String(tableRowCount);
+        const stock  = cells[1] || '';
+        const source = cells[2] || '';
+        const peInfo = cells[4] || '';
+        const price  = cells[5] || '';
+        const bias   = cells[6] || '';
+        const streak = cells[7] || '';
+        const ratio  = cells[8] || '';
+        const grade  = cells[10] || '';
+        const note   = cells[11] || '';
+
+        outLines.push(
+          '#' + rank + ' ' + stock + ' [' + source + '] 【' + grade + '】\n' +
+          '  • 價位：' + price + '（乖離 ' + bias + '）｜PE：' + peInfo + '\n' +
+          '  • 投信：' + streak + '｜' + ratio + '\n' +
+          '  • 診斷：' + note
+        );
+      } else {
+        omittedTableRows++;
+      }
+      continue;
+    }
+
+    if (currentSection === 3 && omittedTableRows > 0 && !line.startsWith('|')) {
+      outLines.push('  ...（第 6～' + (5 + omittedTableRows) + ' 名共 ' + omittedTableRows + ' 檔評比已折疊，詳見 Gmail 總表）');
+      omittedTableRows = 0;
+    }
+
+    if (currentSection === 4) {
+      if (line.indexOf('避雷警示') !== -1) {
+        continue;
+      }
+      if (line.indexOf('重大訊息掃描') === -1 && line !== '') {
+        const prevOutput = outLines[outLines.length - 1] || '';
+        if (prevOutput.indexOf('重大訊息掃描') === -1 && !prevOutput.startsWith('  - ')) {
+          continue;
+        }
+      }
+    }
+
+    let cleanLine = line.replace(/\*\*/g, '');
+    if (cleanLine.startsWith('* ')) {
+      cleanLine = '• ' + cleanLine.substring(2);
+    }
+    outLines.push(cleanLine);
+  }
+
+  if (omittedTableRows > 0) {
+    outLines.push('  ...（第 6～' + (5 + omittedTableRows) + ' 名共 ' + omittedTableRows + ' 檔評比已折疊，詳見 Gmail 總表）');
+  }
+
+  return outLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function escapeHtmlForTelegram(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function splitTextSafely(text, maxLen) {
+  if (text.length <= maxLen) return [text];
+  const chunks = [];
+  let remaining = text;
+
+  while (remaining.length > maxLen) {
+    let splitIdx = remaining.lastIndexOf('\n', maxLen);
+    if (splitIdx <= 0) splitIdx = maxLen;
+    chunks.push(remaining.substring(0, splitIdx));
+    remaining = remaining.substring(splitIdx).trim();
+  }
+  if (remaining.length > 0) chunks.push(remaining);
+  return chunks;
+}
+
+function convertMarkdownToEmailHtml(mdText, sheetUrl) {
+  const lines = mdText.split('\n');
+  let html = '<div style="font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, \'Microsoft JhengHei\', sans-serif; color: #1f2937; line-height: 1.65; max-width: 1000px; margin: 0 auto; padding: 16px;">';
+  let inTable = false;
+  let inList = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+
+    if (line.startsWith('|') && line.endsWith('|')) {
+      if (inList) { html += '</ul>'; inList = false; }
+      if (line.replace(/[\|\-\:\s]/g, '') === '') continue;
+
+      const cells = line.split('|').slice(1, -1).map(c => formatInlineMd(c.trim()));
+      if (!inTable) {
+        html += '<table style="width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px;">';
+        html += '<thead><tr style="background-color: #1e3a8a; color: #ffffff;">';
+        cells.forEach(c => { html += '<th style="padding: 8px 10px; border: 1px solid #d1d5db; text-align: left;">' + c + '</th>'; });
+        html += '</tr></thead><tbody>';
+        inTable = true;
+      } else {
+        html += '<tr style="background-color: #ffffff;">';
+        cells.forEach(c => { html += '<td style="padding: 8px 10px; border: 1px solid #d1d5db;">' + c + '</td>'; });
+        html += '</tr>';
+      }
+      continue;
+    } else if (inTable) {
+      html += '</tbody></table>';
+      inTable = false;
+    }
+
+    if (line.startsWith('* ') || line.startsWith('- ')) {
+      if (!inList) {
+        html += '<ul style="padding-left: 20px; margin: 8px 0;">';
+        inList = true;
+      }
+      html += '<li style="margin-bottom: 6px;">' + formatInlineMd(line.substring(2)) + '</li>';
+      continue;
+    } else if (inList) {
+      html += '</ul>';
+      inList = false;
+    }
+
+    if (line.startsWith('### ')) {
+      html += '<h3 style="color: #1e3a8a; border-bottom: 2px solid #e5e7eb; padding-bottom: 4px; margin-top: 22px; margin-bottom: 10px; font-size: 16px;">' + formatInlineMd(line.substring(4)) + '</h3>';
+    } else if (line.startsWith('📊')) {
+      html += '<div style="background-color: #eff6ff; border-left: 4px solid #2563eb; padding: 12px 16px; font-size: 17px; font-weight: bold; color: #1e40af; margin-bottom: 16px;">' + formatInlineMd(line) + '</div>';
+    } else if (line === '') {
+      html += '<div style="height: 6px;"></div>';
+    } else {
+      html += '<p style="margin: 6px 0;">' + formatInlineMd(line) + '</p>';
+    }
+  }
+
+  if (inTable) html += '</tbody></table>';
+  if (inList) html += '</ul>';
+
+  html += '<hr style="border: none; border-top: 1px solid #e5e7eb; margin: 24px 0 12px 0;">';
+  html += '<p style="font-size: 12px; color: #6b7280;">此報告由 Google Apps Script × Gemini 4 Hydrogen 量化分析管線自動生成。<a href="' + sheetUrl + '" style="color: #2563eb;">點此開啟完整試算表紀錄</a></p>';
+  html += '</div>';
+  return html;
+}
+
+function formatInlineMd(text) {
+  return text.replace(/\*\*(.*?)\*\*/g, '<strong style="color: #111827;">$1</strong>');
+}
+
+function setupReportSheetHeaderIfNeeded(sheet) {
+  const firstCell = String(sheet.getRange('A1').getValue()).trim();
+  if (firstCell !== '分析交易日') {
+    sheet.getRange('A1:D1').setValues([['分析交易日', '查詢標的', 'AI 盤後量化籌碼報告', '系統生成時間']]);
+    sheet.getRange('A1:D1').setFontWeight('bold').setBackground('#f3f4f6');
+    sheet.setFrozenRows(1);
+  }
+}
+
+function parseNumber(val) {
+  if (typeof val === 'number') return val;
+  if (!val) return 0;
+  const cleaned = String(val).replace(/,/g, '').replace(/\+/g, '').trim();
+  const num = parseFloat(cleaned);
+  return isNaN(num) ? 0 : num;
+}
+
+function formatDateHyphen(dateStr) {
+  return dateStr.substring(0, 4) + '-' + dateStr.substring(4, 6) + '-' + dateStr.substring(6, 8);
+}
+
+// =========================================================================
+// 台股盤中（09:00～13:30）每 15 分鐘突發重訊監控與 🔥 高優先級急件 LINE 推播模組
+// =========================================================================
+
+function evaluateHighPriorityMopsEvent(subject) {
+  const priorityLabels = [];
+  if (/現金增資|現增|發行國內.*轉換公司債|可轉債|私募/.test(subject)) {
+    priorityLabels.push('現增/可轉債稀釋警戒');
+  }
+  if (/法人說明會|法說會|業績發表會|投資人會議/.test(subject)) {
+    priorityLabels.push('法說會/業績發表');
+  }
+  if (/自結|達公布注意交易資訊|澄清|媒體報導/.test(subject)) {
+    priorityLabels.push('自結獲利/注意股澄清');
+  }
+  if (/處分.*資產|處分.*有價證券|處分利益|取得.*不動產/.test(subject)) {
+    priorityLabels.push('處分資產/重大投資');
+  }
+  if (/庫藏股|買回股份/.test(subject)) {
+    priorityLabels.push('庫藏股買回');
+  }
+
+  return {
+    isHighPriority: priorityLabels.length > 0,
+    priorityLabels: priorityLabels
+  };
+}
+
+function checkIntradayMaterialInfoAlert() {
+  const now = new Date();
+  const taipeiDow = parseInt(Utilities.formatDate(now, 'Asia/Taipei', 'u'), 10);
+  const hour = parseInt(Utilities.formatDate(now, 'Asia/Taipei', 'H'), 10);
+  const minute = parseInt(Utilities.formatDate(now, 'Asia/Taipei', 'm'), 10);
+  const timeMinutes = hour * 60 + minute;
+
+  if (taipeiDow >= 6 || timeMinutes < 535 || timeMinutes > 815) {
+    Logger.log('目前非台股盤中時段（09:00～13:30），盤中重訊掃描器靜默結束。');
+    return;
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+
+  const watchSet = new Set(['2451', '8299', '8091', '2308', '2383']);
+  if (controlSheet) {
+    const codes = controlSheet.getRange('B3:B18').getValues();
+    codes.forEach(r => {
+      const c = String(r[0]).trim();
+      if (c) watchSet.add(c);
+    });
+  }
+
+  const requests = [
+    {
+      url: 'https://openapi.twse.com.tw/v1/opendata/t187ap04_L',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  const todayStr = Utilities.formatDate(now, 'Asia/Taipei', 'yyyyMMdd');
+  const rocYear = parseInt(todayStr.substring(0, 4), 10) - 1911;
+  const todayRocCompact = String(rocYear) + todayStr.substring(4, 8);
+
+  const props = PropertiesService.getScriptProperties();
+  const cacheKey = 'SENT_MOPS_KEYS_' + todayStr;
+  const sentSet = new Set(JSON.parse(props.getProperty(cacheKey) || '[]'));
+
+  cleanupOldMopsCacheKeys(props, cacheKey);
+
+  const responses = UrlFetchApp.fetchAll(requests);
+  const newAlerts = [];
+
+  responses.forEach((res, idx) => {
+    const marketLabel = idx === 0 ? '上市' : '上櫃';
+    if (res.getResponseCode() !== 200) return;
+
+    try {
+      const list = JSON.parse(res.getContentText());
+      if (!Array.isArray(list)) return;
+
+      list.forEach(item => {
+        const code = getFlexibleField(item, ['公司代號', 'SecuritiesCompanyCode', 'Code']);
+        if (!watchSet.has(code)) return;
+
+        const name = getFlexibleField(item, ['公司名稱', 'CompanyName', 'Name']);
+        const speakDate = getFlexibleField(item, ['發言日期', 'Date']);
+        const speakTime = getFlexibleField(item, ['發言時間', 'Time']);
+        const subject = getFlexibleField(item, ['主旨', 'Subject']).replace(/\r?\n/g, ' ');
+        const description = getFlexibleField(item, ['說明', 'Description']).replace(/\r?\n/g, ' ');
+
+        const cleanDate = speakDate.replace(/\//g, '');
+        if (cleanDate !== todayRocCompact && cleanDate !== todayStr) return;
+
+        const uniqueKey = code + '_' + speakTime + '_' + subject.substring(0, 20);
+        if (sentSet.has(uniqueKey)) return;
+
+        const priorityEval = evaluateHighPriorityMopsEvent(subject);
+        const generalTags = classifyMaterialInfoTags(subject);
+        const displayTags = priorityEval.isHighPriority
+          ? priorityEval.priorityLabels.join(' / ')
+          : (generalTags.length > 0 ? generalTags.join(' / ') : '一般重訊');
+
+        newAlerts.push({
+          uniqueKey: uniqueKey,
+          isHighPriority: priorityEval.isHighPriority,
+          market: marketLabel,
+          code: code,
+          name: name,
+          speakTime: speakTime,
+          tags: displayTags,
+          subject: subject,
+          snippet: description.length > 140 ? (description.substring(0, 140) + '...') : description
+        });
+      });
+    } catch (e) {
+      Logger.log('解析盤中' + marketLabel + '重大訊息失敗：' + e.message);
+    }
+  });
+
+  if (newAlerts.length === 0) {
+    Logger.log('盤中重訊掃描完成：追蹤清單（共 ' + watchSet.size + ' 檔）目前無新增重大訊息。');
+    return;
+  }
+
+  newAlerts.sort((a, b) => {
+    if (a.isHighPriority !== b.isHighPriority) {
+      return a.isHighPriority ? -1 : 1;
+    }
+    return String(a.speakTime).localeCompare(String(b.speakTime));
+  });
+
+  const highPriorityCount = newAlerts.filter(a => a.isHighPriority).length;
+  const headerTime = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM-dd HH:mm');
+
+  const mainTitle = highPriorityCount > 0
+    ? '🔥🚨【高優先級急件｜台股盤中重大價格事件快報】'
+    : '🚨【台股盤中重訊突發快報】';
+
+  const summaryLine = highPriorityCount > 0
+    ? '掃描時間：' + headerTime + '（共 ' + newAlerts.length + ' 則｜含 🔥急件 ' + highPriorityCount + ' 則）'
+    : '掃描時間：' + headerTime + '（新增 ' + newAlerts.length + ' 則）';
+
+  const msgLines = [
+    mainTitle,
+    summaryLine,
+    '━━━━━━━━━━━━━━━━'
+  ];
+
+  newAlerts.forEach((alert, i) => {
+    const itemPrefix = alert.isHighPriority ? '🔥【高優先級急件】' : '📌';
+    msgLines.push(
+      '\n' + (i + 1) + '. ' + itemPrefix + ' ' + alert.code + ' ' + alert.name + ' [' + alert.market + ']',
+      '⏰ 時間：' + alert.speakTime + '｜分類：【' + alert.tags + '】',
+      '📰 主旨：' + alert.subject,
+      '📝 摘要：' + alert.snippet
+    );
+    sentSet.add(alert.uniqueKey);
+  });
+
+  msgLines.push('\n━━━━━━━━━━━━━━━━\n🔗 完整明細已同步更新於試算表');
+
+  const sentSuccess = sendLinePushMessage(msgLines.join('\n'));
+  if (sentSuccess) {
+    props.setProperty(cacheKey, JSON.stringify(Array.from(sentSet)));
+    Logger.log('✅ 已成功發送 LINE 盤中重訊快報（共 ' + newAlerts.length + ' 則，高優先級急件 ' + highPriorityCount + ' 則）並更新已讀快取。');
+  }
+}
+
+function sendLinePushMessage(messageText) {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('LINE_CHANNEL_ACCESS_TOKEN');
+  const userId = props.getProperty('LINE_USER_ID');
+
+  if (!token || !userId) {
+    Logger.log('⚠️ 尚未設定 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID，無法發送 LINE 快訊。');
+    return false;
+  }
+
+  const safeText = messageText.length > 4800 ? (messageText.substring(0, 4800) + '\n...(內容過長已截斷)') : messageText;
+
+  const payload = {
+    to: userId,
+    messages: [{ type: 'text', text: safeText }]
+  };
+
+  const response = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'Authorization': 'Bearer ' + token },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+
+  const code = response.getResponseCode();
+  if (code === 200) {
+    return true;
+  } else {
+    Logger.log('❌ LINE Messaging API 推播失敗 (HTTP ' + code + ')：' + response.getContentText());
+    return false;
+  }
+}
+
+function cleanupOldMopsCacheKeys(props, currentValidKey) {
+  const allKeys = props.getKeys();
+  allKeys.forEach(k => {
+    if (k.startsWith('SENT_MOPS_KEYS_') && k !== currentValidKey) {
+      props.deleteProperty(k);
+    }
+  });
+}
+
+// =========================================================================
+// 排程安裝、診斷、快取管理與三通道測試工具區
+// =========================================================================
+
+function installTriggers() {
+  const targetFunctions = [
+    'checkIntradayMaterialInfoAlert',
+    'runStage1ScanAndChipAnalysis',
+    'generateMultiStockReportFromGemini',
+    'updateTodayMarginOnly',
+    'runMultiStockChipAnalysis',
+    'autoScanTopItcStocksToControl',
+    'runMultiStockPipelineWithGemini'
+  ];
+
+  const existingTriggers = ScriptApp.getProjectTriggers();
+  let deletedCount = 0;
+
+  existingTriggers.forEach(trigger => {
+    const handlerName = trigger.getHandlerFunction();
+    if (targetFunctions.includes(handlerName)) {
+      ScriptApp.deleteTrigger(trigger);
+      deletedCount++;
+    }
+  });
+
+  ScriptApp.newTrigger('checkIntradayMaterialInfoAlert')
+    .timeBased()
+    .everyMinutes(15)
+    .create();
+
+  const scheduleConfigs = [
+    { funcName: 'runStage1ScanAndChipAnalysis', hour: 17 },
+    { funcName: 'generateMultiStockReportFromGemini', hour: 18 },
+    { funcName: 'updateTodayMarginOnly', hour: 21 }
+  ];
+
+  scheduleConfigs.forEach(cfg => {
+    ScriptApp.newTrigger(cfg.funcName)
+      .timeBased()
+      .atHour(cfg.hour)
+      .everyDays(1)
+      .inTimezone('Asia/Taipei')
+      .create();
+  });
+
+  Logger.log('🎉 全部 4 個排程部署完成！共清除 ' + deletedCount + ' 個舊觸發器（盤中每15分鐘巡檢 + 盤後17:00/18:00/21:00）。');
+}
+
+function markTodayMopsAsRead() {
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, 'Asia/Taipei', 'yyyyMMdd');
+  const rocYear = parseInt(todayStr.substring(0, 4), 10) - 1911;
+  const todayRocCompact = String(rocYear) + todayStr.substring(4, 8);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+
+  const watchSet = new Set(['2451', '8299', '8091', '2308', '2383']);
+  if (controlSheet) {
+    const codes = controlSheet.getRange('B3:B18').getValues();
+    codes.forEach(r => {
+      const c = String(r[0]).trim();
+      if (c) watchSet.add(c);
+    });
+  }
+
+  const requests = [
+    {
+      url: 'https://openapi.twse.com.tw/v1/opendata/t187ap04_L',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  const props = PropertiesService.getScriptProperties();
+  const cacheKey = 'SENT_MOPS_KEYS_' + todayStr;
+  const sentSet = new Set(JSON.parse(props.getProperty(cacheKey) || '[]'));
+
+  const responses = UrlFetchApp.fetchAll(requests);
+  let added = 0;
+
+  responses.forEach((res) => {
+    if (res.getResponseCode() !== 200) return;
+    try {
+      const list = JSON.parse(res.getContentText());
+      if (!Array.isArray(list)) return;
+
+      list.forEach(item => {
+        const code = getFlexibleField(item, ['公司代號', 'SecuritiesCompanyCode', 'Code']);
+        if (!watchSet.has(code)) return;
+        const speakDate = getFlexibleField(item, ['發言日期', 'Date']);
+        const speakTime = getFlexibleField(item, ['發言時間', 'Time']);
+        const subject = getFlexibleField(item, ['主旨', 'Subject']).replace(/\r?\n/g, ' ');
+
+        const cleanDate = speakDate.replace(/\//g, '');
+        if (cleanDate !== todayRocCompact && cleanDate !== todayStr) return;
+
+        const uniqueKey = code + '_' + speakTime + '_' + subject.substring(0, 20);
+        if (!sentSet.has(uniqueKey)) {
+          sentSet.add(uniqueKey);
+          added++;
+        }
+      });
+    } catch (e) {}
+  });
+
+  props.setProperty(cacheKey, JSON.stringify(Array.from(sentSet)));
+  Logger.log('✅ 已標記 ' + added + ' 則今日重訊為已讀（快取共 ' + sentSet.size + ' 筆）。');
+}
+
+function resetTodayMopsReadCache() {
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyyMMdd');
+  PropertiesService.getScriptProperties().deleteProperty('SENT_MOPS_KEYS_' + todayStr);
+  Logger.log('🔄 已清除今日（' + todayStr + '）重訊已讀去重快取。');
+}
+
+function dryRunIntradayAlertTest() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+
+  const watchSet = new Set(['2451', '8299', '8091', '2308', '2383']);
+  if (controlSheet) {
+    const codes = controlSheet.getRange('B3:B18').getValues();
+    codes.forEach(r => {
+      const c = String(r[0]).trim();
+      if (c) watchSet.add(c);
+    });
+  }
+
+  const requests = [
+    {
+      url: 'https://openapi.twse.com.tw/v1/opendata/t187ap04_L',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    },
+    {
+      url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }
+  ];
+
+  const responses = UrlFetchApp.fetchAll(requests);
+  const allItems = [];
+
+  responses.forEach((res, idx) => {
+    const marketLabel = idx === 0 ? '上市' : '上櫃';
+    if (res.getResponseCode() !== 200) return;
+
+    try {
+      const list = JSON.parse(res.getContentText());
+      if (!Array.isArray(list)) return;
+
+      list.forEach(item => {
+        const code = getFlexibleField(item, ['公司代號', 'SecuritiesCompanyCode', 'Code']);
+        const name = getFlexibleField(item, ['公司名稱', 'CompanyName', 'Name']);
+        const speakDate = getFlexibleField(item, ['發言日期', 'Date']);
+        const speakTime = getFlexibleField(item, ['發言時間', 'Time']);
+        const subject = getFlexibleField(item, ['主旨', 'Subject']).replace(/\r?\n/g, ' ');
+        const description = getFlexibleField(item, ['說明', 'Description']).replace(/\r?\n/g, ' ');
+
+        if (!code || !subject) return;
+
+        const priorityEval = evaluateHighPriorityMopsEvent(subject);
+        const generalTags = classifyMaterialInfoTags(subject);
+        const displayTags = priorityEval.isHighPriority
+          ? priorityEval.priorityLabels.join(' / ')
+          : (generalTags.length > 0 ? generalTags.join(' / ') : '一般重訊');
+
+        allItems.push({
+          isWatched: watchSet.has(code),
+          isHighPriority: priorityEval.isHighPriority,
+          market: marketLabel,
+          code: code,
+          name: name,
+          speakDate: speakDate,
+          speakTime: speakTime,
+          tags: displayTags,
+          subject: subject,
+          snippet: description.length > 140 ? (description.substring(0, 140) + '...') : description
+        });
+      });
+    } catch (e) {}
+  });
+
+  if (allItems.length === 0) {
+    Logger.log('⚠️ 目前無法從證交所／櫃買中心取得任何重大訊息資料。');
+    return;
+  }
+
+  const watchedUrgent = allItems.filter(a => a.isWatched && a.isHighPriority);
+  const marketUrgent = allItems.filter(a => a.isHighPriority);
+  const watchedNormal = allItems.filter(a => a.isWatched);
+
+  let sample = allItems[0];
+  let sampleSourceLabel = '🧪 全市場一般重訊樣本';
+
+  if (watchedUrgent.length > 0) {
+    sample = watchedUrgent[0];
+    sampleSourceLabel = '🎯🔥 命中觀察股高優先級急件';
+  } else if (marketUrgent.length > 0) {
+    sample = marketUrgent[0];
+    sampleSourceLabel = '🧪🔥 全市場真實高優先級急件樣本';
+  } else if (watchedNormal.length > 0) {
+    sample = watchedNormal[0];
+    sampleSourceLabel = '🎯 命中觀察股真實重訊';
+  }
+
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+  const mainTitle = sample.isHighPriority
+    ? '🔥🚨【高優先級急件｜台股盤中重大價格事件快報（模擬）】'
+    : '🚨【台股盤中重訊突發快報（模擬）】';
+  const summaryLine = sample.isHighPriority
+    ? '測試時間：' + nowStr + '（含 🔥急件 1 則）'
+    : '測試時間：' + nowStr + '（樣本 1 則）';
+  const itemPrefix = sample.isHighPriority ? '🔥【高優先級急件】' : '📌';
+
+  const msgLines = [
+    mainTitle,
+    summaryLine,
+    '樣本來源：' + sampleSourceLabel,
+    '━━━━━━━━━━━━━━━━',
+    '\n1. ' + itemPrefix + ' ' + sample.code + ' ' + sample.name + ' [' + sample.market + ']',
+    '📅 公告時間：' + sample.speakDate + ' ' + sample.speakTime,
+    '🏷️ 分類：【' + sample.tags + '】',
+    '📰 主旨：' + sample.subject,
+    '📝 摘要：' + (sample.snippet || '（無詳細說明欄位）'),
+    '\n━━━━━━━━━━━━━━━━',
+    '✅ 若手機成功收到此卡片，代表高優先級急件分級與 LINE 推播已 100% 正常運作！'
+  ];
+
+  const ok = sendLinePushMessage(msgLines.join('\n'));
+  if (ok) {
+    Logger.log('🎉 模擬推播成功！已發送 [' + sample.code + ' ' + sample.name + '] 至你的 LINE。');
+  }
+}
+
+function testTpex8299Debug() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+  let targetDateStr = controlSheet ? String(controlSheet.getRange('B1').getValue()).trim() : '';
+  if (!targetDateStr) {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    targetDateStr = Utilities.formatDate(d, 'Asia/Taipei', 'yyyyMMdd');
+  }
+  const slashDate = targetDateStr.substring(0, 4) + '/' + targetDateStr.substring(4, 6) + '/' + targetDateStr.substring(6, 8);
+
+  const resCap = UrlFetchApp.fetch('https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O', { muteHttpExceptions: true });
+  Logger.log('1. 上櫃基本資料 HTTP: ' + resCap.getResponseCode());
+  if (resCap.getResponseCode() === 200) {
+    const arr = JSON.parse(resCap.getContentText());
+    const p8299 = arr.find(x => JSON.stringify(x).indexOf('8299') !== -1);
+    const rawInd = p8299 ? getFlexibleField(p8299, ['產業別', 'Industry', 'SecuritiesIndustryCode']) : '';
+    Logger.log('   8299 原始資料: ' + JSON.stringify(p8299 || '未找到'));
+    Logger.log('   8299 產業代碼轉換結果: ' + rawInd + ' -> ' + normalizeIndustryName(rawInd));
+  }
+
+  const resPe = UrlFetchApp.fetch('https://www.tpex.org.tw/www/zh-tw/afterTrading/peQry?date=' + encodeURIComponent(slashDate) + '&cate=EW&response=json', { muteHttpExceptions: true });
+  Logger.log('2. 上櫃本益比 (' + slashDate + ') HTTP: ' + resPe.getResponseCode());
+  if (resPe.getResponseCode() === 200) {
+    const json = JSON.parse(resPe.getContentText());
+    const tbl = (json.tables && json.tables[0]) ? json.tables[0] : null;
+    if (tbl) {
+      Logger.log('   fields 標題陣列: ' + JSON.stringify(tbl.fields));
+      const row8299 = (tbl.data || []).find(r => Array.isArray(r) && r.some(cell => String(cell).trim() === '8299'));
+      Logger.log('   8299 該列數據: ' + JSON.stringify(row8299 || '未找到'));
+    }
+  }
+}
+
+function testMarginFetchDebug() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const controlSheet = ss.getSheetByName('Control');
+  const manualDate = controlSheet ? String(controlSheet.getRange('B1').getValue()).trim() : '';
+
+  const testDates = [];
+  if (manualDate) {
+    testDates.push(manualDate);
+  } else {
+    const d = new Date();
+    for (let i = 0; i < 5; i++) {
+      testDates.push(Utilities.formatDate(d, 'Asia/Taipei', 'yyyyMMdd'));
+      d.setDate(d.getDate() - 1);
+    }
+  }
+
+  for (let i = 0; i < testDates.length; i++) {
+    const dStr = testDates[i];
+    const url = 'https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date=' + dStr + '&selectType=MS';
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (res.getResponseCode() !== 200) continue;
+
+    const json = JSON.parse(res.getContentText());
+    const parsed = parseTwseMarginSummary(json);
+    if (parsed) {
+      Logger.log('[' + dStr + '] ✅ 解析成功！餘額 = ' + parsed.balanceYi + ' 億｜增減 = ' + parsed.changeYi + ' 億｜欄位：' + JSON.stringify(parsed.fields));
+      return;
+    }
+    Utilities.sleep(300);
+  }
+  Logger.log('❌ 候選日期皆無有效融資數據。');
+}
+
+function testAllNotificationChannels() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetUrl = ss ? ss.getUrl() : 'https://docs.google.com/spreadsheets';
+  const props = PropertiesService.getScriptProperties();
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+
+  const results = { gmail: '未執行', telegram: '未執行', line: '未執行' };
+
+  try {
+    const recipientEmail = Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
+    if (recipientEmail) {
+      MailApp.sendEmail({
+        to: recipientEmail,
+        subject: '✅ [系統連線測試] 台股量化管線三通道測試信 (' + nowStr + ')',
+        body: 'Gmail 通道連線成功！\n測試時間：' + nowStr + '\n試算表連結：' + sheetUrl
+      });
+      results.gmail = '✅ 成功（已寄至 ' + recipientEmail + '）';
+    }
+  } catch (e) {
+    results.gmail = '❌ 失敗：' + e.message;
+  }
+
+  try {
+    const tgToken = props.getProperty('TELEGRAM_BOT_TOKEN');
+    const tgChatId = props.getProperty('TELEGRAM_CHAT_ID');
+    if (tgToken && tgChatId) {
+      const tgEndpoint = 'https://api.telegram.org/bot' + encodeURIComponent(tgToken) + '/sendMessage';
+      const tgRes = UrlFetchApp.fetch(tgEndpoint, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify({
+          chat_id: tgChatId,
+          text: '✅ <b>【Telegram 推播通道連線成功】</b>\n⏰ 時間：' + nowStr,
+          parse_mode: 'HTML'
+        }),
+        muteHttpExceptions: true
+      });
+      results.telegram = tgRes.getResponseCode() === 200 ? '✅ 成功' : '❌ 失敗：' + tgRes.getContentText();
+    } else {
+      results.telegram = '⚠️ 略過：未設定 Telegram 屬性';
+    }
+  } catch (e) {
+    results.telegram = '❌ 失敗：' + e.message;
+  }
+
+  try {
+    const lineOk = sendLinePushMessage('✅【LINE 推播通道連線成功】\n⏰ 時間：' + nowStr);
+    results.line = lineOk ? '✅ 成功' : '❌ 失敗';
+  } catch (e) {
+    results.line = '❌ 失敗：' + e.message;
+  }
+
+  Logger.log('📊 三通道測試總結 -> Gmail: ' + results.gmail + ' | Telegram: ' + results.telegram + ' | LINE: ' + results.line);
+}
