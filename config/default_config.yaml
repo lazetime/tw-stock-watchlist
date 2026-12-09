@@ -1,0 +1,37 @@
+core_watchlist:
+  - code: "6271"
+    name: "同欣電"
+    manual_issued_lots: 0
+  - code: "2308"
+    name: "台達電"
+    manual_issued_lots: 0
+  - code: "2383"
+    name: "台光電"
+    manual_issued_lots: 0
+  - code: "3583"
+    name: "辛耘"
+    manual_issued_lots: 0
+  - code: "8299"
+    name: "群聯"
+    manual_issued_lots: 0
+  - code: "2317"
+    name: "鴻海"
+    manual_issued_lots: 0
+  - code: "3081"
+    name: "聯亞"
+    manual_issued_lots: 0
+  - code: "6683"
+    name: "雍智科技"
+    manual_issued_lots: 0
+
+screener:
+  min_volume_lots: 500
+  min_itc_volume_ratio_pct: 8.0
+  screener_limit: 8
+
+notifications:
+  enable_gmail: true
+  enable_line: true
+
+cache:
+  chip_lookback_trading_days: 25
