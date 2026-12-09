@@ -134,8 +134,8 @@ async def _fetch_tpex_pe_openapi(client: AsyncHttpClient) -> dict[str, dict[str,
 async def _fetch_tpex_pe_qry(client: AsyncHttpClient, date_str: str) -> dict[str, dict[str, Any]]:
     slash_date = format_date_slash(date_str)
     url = (
-        "https://www.tpex.org.tw/www/zh-tw/afterTrading/peQry"
-        f"?date={quote(slash_date, safe='')}&cate=EW&response=json"
+        "https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate"
+        f"?date={quote(slash_date, safe='')}&cate=&response=json"
     )
     res = await client.get_json(url)
     pe_map: dict[str, dict[str, Any]] = {}
@@ -176,16 +176,16 @@ async def fetch_market_pe_ratios(
         try:
             tpex_map = await _fetch_tpex_pe_openapi(client)
             if tpex_map and not any(v.get("pe") is not None for v in tpex_map.values()):
-                warnings.append("上櫃本益比 OpenAPI 欄位疑似異動（無有效 PE 數值），切換 peQry 備援")
+                warnings.append("上櫃本益比 OpenAPI 欄位疑似異動（無有效 PE 數值），切換 peQryDate 備援")
                 tpex_map = {}
         except FetchError as exc:
-            warnings.append(f"上櫃本益比 OpenAPI 異常，切換 peQry 備援：{exc}")
+            warnings.append(f"上櫃本益比 OpenAPI 異常，切換 peQryDate 備援：{exc}")
 
     if not tpex_map:
         try:
             tpex_map = await _fetch_tpex_pe_qry(client, date_str)
         except FetchError as exc:
-            warnings.append(f"上櫃本益比 peQry 抓取失敗：{exc}")
+            warnings.append(f"上櫃本益比 peQryDate 抓取失敗：{exc}")
         if not tpex_map:
             warnings.append(f"上櫃本益比 ({date_str}) 無有效資料")
 

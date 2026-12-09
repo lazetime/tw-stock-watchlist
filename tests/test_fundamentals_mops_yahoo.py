@@ -40,7 +40,7 @@ async def test_company_capitals_and_tpex_pe_fallback_and_valuation():
         respx.get("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis").mock(
             return_value=httpx.Response(500)
         )
-        respx.get(url__startswith="https://www.tpex.org.tw/www/zh-tw/afterTrading/peQry").mock(
+        respx.get(url__startswith="https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate").mock(
             return_value=httpx.Response(200, json={
                 "tables": [{
                     "fields": ["股票代號", "名稱", "本益比", "每股股利", "股利年度", "殖利率(%)", "股價淨值比"],
@@ -88,6 +88,34 @@ async def test_tpex_pe_openapi_primary_succeeds():
             pe_map, warnings = await fetch_market_pe_ratios(client, "20261209", is_historical=False)
     assert pe_map["8299"]["pe"] == 19.2
     assert pe_map["8299"]["pb"] == 3.1
+    assert not warnings
+
+
+@pytest.mark.asyncio
+async def test_tpex_pe_historical_uses_peqrydate_endpoint():
+    with respx.mock:
+        respx.get("https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?response=json&date=20261208&selectType=ALL").mock(
+            return_value=httpx.Response(200, json={"stat": "OK", "fields": ["證券代號", "本益比", "殖利率(%)", "股價淨值比"], "data": []})
+        )
+        route = respx.get(
+            "https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate?date=2026%2F12%2F08&cate=&response=json"
+        ).mock(
+            return_value=httpx.Response(200, json={
+                "tables": [{
+                    "fields": ["股票代號", "公司名稱", "本益比", "每股股利", "股利年度", "殖利率(%)", "股價淨值比", "財報年/季"],
+                    "data": [
+                        ["8299", "群聯", "4.80", "23.19", 114, "1.40", "3.08", "115Q3"],
+                        ["6683", "雍智科技", "32.86", "9.00", 114, "1.18", "6.26", "115Q3"],
+                    ],
+                }]
+            })
+        )
+        async with AsyncHttpClient(base_backoff=0.01) as client:
+            pe_map, warnings = await fetch_market_pe_ratios(client, "20261208", is_historical=True)
+
+    assert route.call_count == 1
+    assert pe_map["8299"]["pe"] == 4.80
+    assert pe_map["6683"]["pe"] == 32.86
     assert not warnings
 
 

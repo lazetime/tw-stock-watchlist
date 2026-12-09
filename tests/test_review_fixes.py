@@ -33,7 +33,7 @@ async def test_tpex_pe_openapi_schema_drift_falls_back_to_peqry():
                 {"SecuritiesCompanyCode": "3105", "UnexpectedField": "25.10"},
             ])
         )
-        respx.get(url__startswith="https://www.tpex.org.tw/www/zh-tw/afterTrading/peQry").mock(
+        respx.get(url__startswith="https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate").mock(
             return_value=httpx.Response(200, json={
                 "tables": [{
                     "fields": ["股票代號", "名稱", "本益比", "每股股利", "股利年度", "殖利率(%)", "股價淨值比"],
